@@ -42,13 +42,14 @@
     "maximizable": false,
     "closeOnPress": false
   },
+  "application": { "quitMode": "explicit" },
   "capabilities": {
     "application": true,
     "network": { "hosts": ["*"] },
     "clipboard": true,
     "picker": true,
     "statusBar": true,
-    "windows": { "kinds": ["normal", "panel"], "max": 2 },
+    "windows": { "kinds": ["normal", "panel"], "max": 3 },
     "openUrl": { "schemes": ["https"] },
     "process": { "exit": true }
   },

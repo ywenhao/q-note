@@ -1,5 +1,13 @@
 import { expect, open, test } from "nsh/test";
 
+test("opens the main desktop window while the editor and dock are closed", async () => {
+  const app = await open("./App.tsx", { platform: "windows", locale: "en-US" });
+  await app.waitFor("new-note");
+  expect(app.window("main").state()?.visible).toBe(true);
+  expect(app.window("editor").state()).toBe(null);
+  expect(app.window("dock").state()).toBe(null);
+});
+
 test("creates, edits, copies and deletes a note using NSH controls", async () => {
   const app = await open("./App.tsx", {
     platform: "web",

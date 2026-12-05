@@ -4,7 +4,7 @@ The `nsh` branch replaces the active Vue/Tauri entry with an NSH TSX application
 
 ## UI and state
 
-`App.tsx` mounts `src/QNote.tsx`. Native `nsh/base` buttons, switches, inputs, dialogs, progress and context menus use the project's existing colors from `src/theme.ts` and the original palette in `src/types.ts`. The model uses NSH signals; all translations remain in `src/i18n.ts`.
+`App.tsx` mounts `src/QNote.tsx` in the explicit desktop `main` window or directly in the browser preview. Native `nsh/base` buttons, switches, inputs, dialogs, progress and context menus use the project's existing colors from `src/theme.ts` and the original palette in `src/types.ts`. The model uses NSH signals and all translations are in `src/i18n.ts`.
 
 `src/desktop.ts` owns window bounds, tray actions, topmost state, dock positioning and edge animations. On Windows a small OS bridge clips the floating window's hidden part so it does not appear on an adjacent monitor. Other platforms use NSH's positioning and transparent windows.
 
@@ -20,11 +20,15 @@ Before opening a new database, migration uses SQLite's snapshot copy into a temp
 
 The browser preview uses a separate NSH storage namespace; its editor is an in-page dialog. Desktop-only settings are disabled there.
 
+NSH encodes local images as data URLs after the native file reader loads them. JSON import reads the file selected in NSH's native Open dialog. Export uses the native Save As dialog to choose its destination.
+
+On packaged Windows and Linux builds, new launch-at-login registrations use `Application.setLaunchAtLogin`. Existing enabled registrations are used until the user turns them off. Development hosts, macOS LaunchAgents, and registrations which the NSH backend cannot enable use the legacy path. Setting changes and JSON imports restore the previous OS state if the database write fails.
+
 ## Updates and distribution
 
 Published tags use `nsh-v*`; the updater reads only that channel from GitHub. Releases keep `latest: false` to preserve the original variant's current release. Each archive's manifest URL is absolute, its app ID is checked and downloads require a valid SHA-256, positive size and supported archive extension.
 
-HTTP transfers run asynchronously. Cancellation drops the active request immediately, including a stalled response, and discards the temporary file. The NSH updater library verifies received bytes and installs with its own executable/identity checks and rollback. Window settings and dirty editor recovery are flushed before installation or explicit quit.
+HTTP transfers run asynchronously. Cancellation drops the active request immediately, including a stalled response, and discards the temporary file. The current NSH updater verifies the received bytes. The installer is pinned separately to NSH 0.6.0, which requires the archive to contain the same app ID and executable and preserves the installed path during rollback or replacement. Window settings and dirty editor recovery are flushed before installation or explicit quit.
 
 ## Verification
 

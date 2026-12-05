@@ -1,4 +1,5 @@
-use nsh_updater::{Available, Config, Download, install::Installation};
+use nsh_updater::{Available, Config, Download, Manifest};
+use q_note_update_install::Installation;
 use serde_json::json;
 use std::{
     io::Write,
@@ -122,10 +123,7 @@ pub async fn check() -> Result<Option<String>> {
     } else {
         None
     };
-    let Some(available) = config
-        .check(&manifest, signature.as_deref(), &nsh_updater::platform())
-        .map_err(err)?
-    else {
+    let Some(available) = check_manifest(&config, &manifest, signature.as_deref())? else {
         return Ok(None);
     };
     let can_install = available
@@ -149,6 +147,20 @@ pub async fn check() -> Result<Option<String>> {
         archive: None,
     });
     Ok(Some(result))
+}
+
+fn check_manifest(
+    config: &Config,
+    manifest: &[u8],
+    signature: Option<&[u8]>,
+) -> Result<Option<Available>> {
+    let metadata: Manifest = serde_json::from_slice(manifest).map_err(err)?;
+    if metadata.id != config.id {
+        return Err("Update manifest belongs to another application".into());
+    }
+    config
+        .check(manifest, signature, &nsh_updater::platform())
+        .map_err(err)
 }
 
 pub async fn download() -> Result<()> {
@@ -271,6 +283,26 @@ fn supported_archive(url: &str) -> bool {
 mod tests {
     use super::*;
     use std::{io::Read, net::TcpListener};
+
+    #[test]
+    fn only_accepts_a_manifest_for_q_note() {
+        let config = Config::parse(
+            br#"{"id":"com.win11.q-note","version":"1.0.0","github":"ywenhao/q-note"}"#,
+        )
+        .unwrap();
+        let mut manifest = json!({
+            "id": config.id,
+            "version": "1.0.1",
+            "platforms": { (nsh_updater::platform()): { "url": "https://example.com/update.zip" } },
+        });
+        assert!(
+            check_manifest(&config, &serde_json::to_vec(&manifest).unwrap(), None)
+                .unwrap()
+                .is_some()
+        );
+        manifest["id"] = json!("com.example.other");
+        assert!(check_manifest(&config, &serde_json::to_vec(&manifest).unwrap(), None).is_err());
+    }
 
     #[tokio::test]
     async fn cancelling_stalled_transfer_stops_request_and_prevents_installation() {

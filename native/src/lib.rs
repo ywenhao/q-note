@@ -148,18 +148,23 @@ impl Files {
     }
 }
 
-/// Launch-at-login integration for the current user's desktop session.
+/// Launch-at-login compatibility for older registrations and development hosts.
 #[module]
 pub struct Startup;
 
 #[module]
 impl Startup {
-    /// Reads the actual operating system launch-at-login setting.
+    /// Reports whether the legacy launch-at-login registration is enabled.
     pub fn enabled() -> Result<bool, String> {
-        native_only!(|| system::autostart()?.is_enabled().map_err(|e| e.to_string()))
+        native_only!(|| match system::autostart()?.is_enabled() {
+            Err(auto_launch::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(false)
+            }
+            result => result.map_err(|error| error.to_string()),
+        })
     }
 
-    /// Enables or disables launch at login for the packaged executable.
+    /// Enables or disables the legacy launch-at-login registration.
     pub fn set_enabled(enabled: bool) -> Result<(), String> {
         native_only!(|| {
             let app = system::autostart()?;

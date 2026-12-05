@@ -1,4 +1,15 @@
 import { mount } from "nsh";
+import { isAvailable, Window } from "nsh/desktop";
 import { QNote } from "./src/QNote";
 
-mount(QNote);
+function App() {
+  return isAvailable ? (
+    <Window id="main">
+      <QNote />
+    </Window>
+  ) : (
+    <QNote />
+  );
+}
+
+mount(App);

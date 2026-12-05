@@ -1,4 +1,4 @@
-use base64::Engine;
+use nsh_core::platform::clipboard::data_uri;
 
 pub fn autostart() -> Result<auto_launch::AutoLaunch, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -38,10 +38,7 @@ pub fn image(path: &str) -> Result<String, String> {
         _ => return Err("Unsupported image type".into()),
     };
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    Ok(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    Ok(data_uri(mime, &bytes))
 }
 
 #[cfg(windows)]

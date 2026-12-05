@@ -10,9 +10,10 @@ import {
   Storage,
 } from "nsh";
 import { Application } from "nsh/desktop";
-import { Files, Startup, Updates } from "q-note/native";
+import { Files, Updates } from "q-note/native";
 import { translations } from "./i18n";
 import { createExportPayload, normalizeImportPayload } from "./lib/appData";
+import { launchAtLogin, saveWithLaunchAtLogin } from "./lib/launchAtLogin";
 import {
   getTopSortOrder,
   normalizeManualOrder,
@@ -95,7 +96,7 @@ export function createModel() {
       });
       try {
         if (platform.os !== "web")
-          settings.set({ ...settings(), autoStart: Startup.enabled() });
+          settings.set({ ...settings(), autoStart: await launchAtLogin() });
       } catch (error) {
         console.error(error);
       }
@@ -251,18 +252,13 @@ export function createModel() {
   }
 
   async function toggleAutoStart(checked: boolean) {
-    const previous = settings().autoStart;
     await guard(
       async () => {
         if (platform.os === "web")
           throw new Error("Launch at login requires the desktop app");
-        Startup.setEnabled(checked);
-        try {
-          await persistence.saveSettings({ ...settings(), autoStart: checked });
-        } catch (error) {
-          Startup.setEnabled(previous);
-          throw error;
-        }
+        await saveWithLaunchAtLogin(checked, () =>
+          persistence.saveSettings({ ...settings(), autoStart: checked }),
+        );
         settings.set({ ...settings(), autoStart: checked });
         notify(t().autoStartUpdated);
       },
@@ -299,14 +295,9 @@ export function createModel() {
         if (raw === null) return;
         const data = normalizeImportPayload(JSON.parse(raw));
         data.settings.docked = false;
-        const previous = settings();
-        if (platform.os !== "web") Startup.setEnabled(data.settings.autoStart);
-        try {
-          await persistence.replaceAppData(data);
-        } catch (error) {
-          if (platform.os !== "web") Startup.setEnabled(previous.autoStart);
-          throw error;
-        }
+        await saveWithLaunchAtLogin(data.settings.autoStart, () =>
+          persistence.replaceAppData(data),
+        );
         batch(() => {
           notes.set(sortNotes(data.notes));
           settings.set(data.settings);

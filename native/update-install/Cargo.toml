@@ -1,0 +1,9 @@
+[package]
+name = "q-note-update-install"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Preserve the app ID and executable path checks of the original installer.
+nsh-updater = "=0.6.0"
