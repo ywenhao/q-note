@@ -6,4 +6,4 @@ publish = false
 
 [dependencies]
 # Preserve the app ID and executable path checks of the original installer.
-nsh-updater = "=0.6.0"
+nsh-updater = "=0.8.0"
