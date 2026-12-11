@@ -21,10 +21,10 @@ pub fn open() -> Result<Database> {
     if !path.exists() && std::env::var_os("Q_NOTE_DATA_DIR").is_none() {
         let mut candidates = vec![];
         if let Some(dir) = dirs::config_dir() {
-            candidates.push(dir.join("com.win11.q-note/q-note.db"));
+            candidates.push(dir.join("com.qnote.app/q-note.db"));
         }
         if let Some(dir) = dirs::data_dir() {
-            candidates.push(dir.join("com.win11.q-note/q-note.db"));
+            candidates.push(dir.join("com.qnote.app/q-note.db"));
         }
         migrate_before_open(&path, &candidates)?;
     }
