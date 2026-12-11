@@ -14,7 +14,7 @@ serde_json = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 dirs = "6"
 auto-launch = "0.5"
-nsh-updater = "=0.8.1"
+nsh-updater = "=0.8.0"
 q-note-update-install = { path = "update-install" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["sync", "time", "macros"] }
