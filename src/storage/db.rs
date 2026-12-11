@@ -350,7 +350,7 @@ fn migrate_legacy_database(next_path: &std::path::Path) -> Result<()> {
     }
     // Legacy Windows / Tauri app config location
     if let Some(config) = dirs::config_dir() {
-        let legacy = config.join("com.win11.q-note").join(DATABASE_FILE_NAME);
+        let legacy = config.join("com.qnote.app").join(DATABASE_FILE_NAME);
         if legacy.exists() {
             std::fs::copy(legacy, next_path)?;
         }

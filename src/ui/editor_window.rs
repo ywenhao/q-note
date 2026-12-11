@@ -73,6 +73,9 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        window.set_app_id(env!("Q_NOTE_APP_ID"));
+
         let initial_draft = {
             let app = state.read(cx);
             note_id

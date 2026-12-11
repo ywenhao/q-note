@@ -71,6 +71,15 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    {
+        let app_id: Vec<u16> = env!("Q_NOTE_APP_ID").encode_utf16().chain([0]).collect();
+        // SAFETY: app_id is NUL-terminated UTF-16 and lives through the call.
+        unsafe {
+            windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+        }
+    }
+
     Application::new()
         .with_assets(AppAssets)
         .run(|cx: &mut App| {
