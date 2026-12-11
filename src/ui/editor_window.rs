@@ -37,6 +37,9 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        window.set_app_id(env!("Q_NOTE_APP_ID"));
+
         let (draft_content, draft_color, draft_pinned, attachments) = {
             let app = state.read(cx);
             if let Some(recovery) = app.editor_draft_recovery.as_ref() {

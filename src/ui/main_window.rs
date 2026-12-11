@@ -30,6 +30,9 @@ pub struct MainWindow {
 
 impl MainWindow {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "linux")]
+        window.set_app_id(env!("Q_NOTE_APP_ID"));
+
         window.on_window_should_close(cx, {
             let state = state.clone();
             move |window, cx| {

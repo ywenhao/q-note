@@ -22,6 +22,9 @@ pub struct DockWindow {
 
 impl DockWindow {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "linux")]
+        window.set_app_id(env!("Q_NOTE_APP_ID"));
+
         window.on_window_should_close(cx, |_, _| false);
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         Self {

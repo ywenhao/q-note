@@ -22,6 +22,19 @@ use crate::models::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
 use crate::ui::main_window::MainWindow;
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            #[link_name = "SetCurrentProcessExplicitAppUserModelID"]
+            fn set_app_user_model_id(app_id: *const u16) -> i32;
+        }
+
+        let app_id: Vec<u16> = env!("Q_NOTE_APP_ID").encode_utf16().chain([0]).collect();
+        // SAFETY: app_id is NUL-terminated UTF-16 and lives through the call.
+        unsafe { set_app_user_model_id(app_id.as_ptr()) };
+    }
+
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
         ui::init(cx);
