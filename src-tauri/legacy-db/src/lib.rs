@@ -5,7 +5,7 @@ use std::{
 
 pub const DATABASE_FILE_NAME: &str = "q-note.db";
 pub const DATA_DIR_NAME: &str = ".q-note";
-pub const APP_IDENTIFIER: &str = "com.win11.q-note";
+pub const APP_IDENTIFIER: &str = "com.qnote.app";
 
 pub fn home_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -172,8 +172,8 @@ mod tests {
         assert!(
             candidates
                 .iter()
-                .any(|path| path.ends_with("com.win11.q-note/q-note.db")),
-            "expected a ~/.config/com.win11.q-note/q-note.db candidate, got {candidates:?}"
+                .any(|path| path.ends_with("com.qnote.app/q-note.db")),
+            "expected a ~/.config/com.qnote.app/q-note.db candidate, got {candidates:?}"
         );
     }
 }

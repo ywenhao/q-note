@@ -1392,7 +1392,7 @@ settings 的 `app` 行保存完整设置 JSON；`pending-update-editor-draft` �
 
 ### DB-002 先迁移旧库再开新库 [P0 I/N]
 
-- 前置：Windows 旧 `%APPDATA%/com.win11.q-note/q-note.db` 有 N1+M1，新位置不存在。
+- 前置：Windows 旧 `%APPDATA%/com.qnote.app/q-note.db` 有 N1+M1，新位置不存在。
 - 步骤：首次启动，记录文件创建/打开顺序，读取新旧库。
 - 预期：先复制完整旧数据再打开/创建新库；新库显示 N1+M1，旧库保留且可读；不得先创建空新库导致跳过迁移。
 

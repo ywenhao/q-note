@@ -149,7 +149,7 @@ Q Note stores its SQLite database in the user home folder:
 | Windows     | `C:\Users\<username>\.q-note\q-note.db` |
 | macOS/Linux | `~/.q-note/q-note.db`                   |
 
-If an older Windows install already has data in `%APPDATA%\com.win11.q-note\q-note.db`, Q Note copies it to the new location on first launch.
+If a database is present in `%APPDATA%\com.qnote.app\q-note.db`, Q Note copies it to the new location on first launch.
 
 ## License
 
