@@ -25,7 +25,7 @@ Q Note is a Native Shell (https://nsh.dev) desktop app with TypeScript TSX, nati
 - `pnpm release:patch`, `pnpm release:minor` and `pnpm release:major` require a clean tree, synchronize package.json, nsh.json, native/Cargo.toml and native/Cargo.lock, run checks, then commit, tag and push.
 - Tags use `nsh-vX.Y.Z`. The NSH release workflow publishes portable platform archives and an NSH update manifest without replacing the main variant's latest release.
 - The updater checks published `nsh-v*` releases only. Never offer the previous framework's packages to the NSH installer.
-- `scripts/nsh.mjs` selects the installed CLI from PATH or `Q_NOTE_NSH_BIN`. CI and release jobs install the version pinned in `native/Cargo.toml`. Dependabot groups updates to both NSH crates and `native/Cargo.lock` into a PR against `nsh` for CI verification. Its configuration lives on the default branch (`main`).
+- `scripts/nsh.mjs` selects the installed CLI from PATH or `Q_NOTE_NSH_BIN`. CI and release jobs use `native-shell/setup-nsh` to install the version pinned in `native/Cargo.toml`. Dependabot groups updates to both NSH crates and `native/Cargo.lock` into a PR against `nsh` for CI verification. Its configuration lives on the default branch (`main`).
 - Do not execute release scripts or publish without the user's authorization.
 
 ## Working Rules
