@@ -93,7 +93,7 @@ pnpm build
 | Windows     | `C:\Users\<用户名>\.q-note\q-note.db` |
 | macOS/Linux | `~/.q-note/q-note.db`                 |
 
-如果旧版本 Windows 数据仍在 `%APPDATA%\com.win11.q-note\q-note.db`，应用首次启动时会自动复制到新位置，不会删除旧文件。
+如果 Windows 配置目录 `%APPDATA%\com.qnote.app\q-note.db` 中有数据库，应用首次启动时会自动复制到新位置，不会删除旧文件。
 
 导出的 JSON 包含：
 
