@@ -44,7 +44,7 @@ fn configuration() -> Option<(Config, Installation)> {
     };
     let bytes = std::fs::read(resources.join("assets").join(nsh_updater::CONFIG_ASSET)).ok()?;
     let config = Config::parse(&bytes).ok()?;
-    if config.id != "com.win11.q-note" || config.version != env!("CARGO_PKG_VERSION") {
+    if config.id != "com.qnote.app" || config.version != env!("CARGO_PKG_VERSION") {
         return None;
     }
     let installation = Installation::current(&config.id, &bytes)?;
@@ -286,10 +286,9 @@ mod tests {
 
     #[test]
     fn only_accepts_a_manifest_for_q_note() {
-        let config = Config::parse(
-            br#"{"id":"com.win11.q-note","version":"1.0.0","github":"ywenhao/q-note"}"#,
-        )
-        .unwrap();
+        let config =
+            Config::parse(br#"{"id":"com.qnote.app","version":"1.0.0","github":"ywenhao/q-note"}"#)
+                .unwrap();
         let mut manifest = json!({
             "id": config.id,
             "version": "1.0.1",
