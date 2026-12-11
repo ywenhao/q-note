@@ -42,7 +42,7 @@ pnpm dev
 
 ## 数据兼容
 
-数据库路径保持不变：Windows 为 `C:\Users\<用户名>\.q-note\q-note.db`，macOS/Linux 为 `~/.q-note/q-note.db`。新文件尚不存在时，先复制旧位置 `%APPDATA%\com.win11.q-note\q-note.db`，包含尚在 SQLite 日志中的内容；不覆盖已有新文件，也不删除旧文件。
+数据库路径保持不变：Windows 为 `C:\Users\<用户名>\.q-note\q-note.db`，macOS/Linux 为 `~/.q-note/q-note.db`。新文件尚不存在时，先复制旧位置 `%APPDATA%\com.qnote.app\q-note.db`，包含尚在 SQLite 日志中的内容；不覆盖已有新文件，也不删除旧文件。
 
 原有便签、附件、色板、置顶、排序、文字高度、语言、窗口状态及设置继续兼容。导出 JSON 包含格式版本、导出时间、便签、附件和设置；导入整体替换，取消、解析失败或写入失败均保留原数据。
 

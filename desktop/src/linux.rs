@@ -44,9 +44,9 @@ pub fn run() -> anyhow::Result<()> {
         nsh_ui_mobile::registry(),
         q_note_native::__nsh_native_module(),
     ]);
-    glib::set_prgname(Some("com.win11.q-note"));
+    glib::set_prgname(Some("com.qnote.app"));
     let app = gtk::Application::builder()
-        .application_id("com.win11.q-note")
+        .application_id("com.qnote.app")
         .build();
     let running: Rc<RefCell<Option<Host>>> = Rc::new(RefCell::new(None));
     let active = running.clone();
@@ -120,7 +120,7 @@ impl Host {
             );
         }
         let view = AppView::new(AppOptions {
-            app_id: "com.win11.q-note".into(),
+            app_id: "com.qnote.app".into(),
             title: host::title(role),
             size: (frame.width as i32, frame.height as i32),
             appearance: Appearance::Light,

@@ -14,9 +14,9 @@ const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const { version } = JSON.parse(
   readFileSync(join(root, "package.json"), "utf8"),
 );
-const uiVersion = JSON.parse(
+const { id, version: uiVersion } = JSON.parse(
   readFileSync(join(root, "ui/nsh.json"), "utf8"),
-).version;
+);
 const rustVersion = readFileSync(join(root, "Cargo.toml"), "utf8").match(
   /^version\s*=\s*"([^"]+)"/m,
 )?.[1];
@@ -70,7 +70,7 @@ if (os === "darwin") {
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>Q Note</string>
 <key>CFBundleDisplayName</key><string>Q Note</string>
-<key>CFBundleIdentifier</key><string>com.win11.q-note</string>
+<key>CFBundleIdentifier</key><string>${id}</string>
 <key>CFBundleExecutable</key><string>q-note</string>
 <key>CFBundleIconFile</key><string>icon.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -86,7 +86,7 @@ if (os === "darwin") {
     "--sign",
     "-",
     "--identifier",
-    "com.win11.q-note",
+    id,
     packagedBinary,
   ]);
   run("ditto", [

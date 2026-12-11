@@ -158,7 +158,7 @@ impl Host {
             None,
             AppOptions {
                 title: host::title(role),
-                app_id: "com.win11.q-note".into(),
+                app_id: "com.qnote.app".into(),
                 size: (frame.width as i32, frame.height as i32),
                 appearance: Appearance::Light,
                 limits: Limits::standalone_desktop(),

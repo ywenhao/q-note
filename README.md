@@ -49,7 +49,7 @@ The SQLite database remains compatible with previous Q Note versions:
 | Windows       | `C:\Users\<username>\.q-note\q-note.db` |
 | macOS / Linux | `~/.q-note/q-note.db`                   |
 
-Before creating a new database, the app copies an existing legacy `%APPDATA%\com.win11.q-note\q-note.db` without overwriting an existing destination or deleting the original. Live SQLite journal contents are included. JSON export contains notes, attachments, settings, format version, and export time. Import replaces all notes and settings atomically; cancellation or failure preserves the previous data.
+Before creating a new database, the app copies an existing legacy `%APPDATA%\com.qnote.app\q-note.db` without overwriting an existing destination or deleting the original. Live SQLite journal contents are included. JSON export contains notes, attachments, settings, format version, and export time. Import replaces all notes and settings atomically; cancellation or failure preserves the previous data.
 
 ## Packaging and releases
 
