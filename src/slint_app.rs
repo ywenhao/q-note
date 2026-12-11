@@ -29,9 +29,16 @@ use crate::{
 };
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .select()?;
+    let backend = slint::BackendSelector::new().backend_name("winit".into());
+    #[cfg(target_os = "linux")]
+    let backend = backend.with_winit_window_attributes_hook(|attributes| {
+        use winit::platform::wayland::WindowAttributesExtWayland as _;
+
+        // Winit uses this name for both the Wayland app ID and X11 window class.
+        let app_id = env!("Q_NOTE_APP_ID");
+        attributes.with_name(app_id, app_id)
+    });
+    backend.select()?;
 
     let controller = Controller::new()?;
     controller.start()?;
