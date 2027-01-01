@@ -1,0 +1,79 @@
+namespace q_note
+
+const CF_STRING_ENCODING_UTF8: u32 = 0x08000100u32
+const WIN_PRIMARY_LANG_MASK: u16 = 0x03FFu16
+const WIN_LANG_CHINESE: u16 = 0x0004u16
+
+@target(os: "macos")
+pub extern service DarwinLocaleSys {
+    fn preferred_languages() -> u64 = "CFLocaleCopyPreferredLanguages"
+    fn array_count(arr: u64) -> i64 = "CFArrayGetCount"
+    fn array_at(arr: u64, index: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn string_utf8(cf_str: u64, @ptr mut buf: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    fn cf_release(obj: u64) = "CFRelease"
+}
+
+@target(os: "windows")
+pub extern service WinLocaleSys {
+    fn user_ui_language() -> u16 = "GetUserDefaultUILanguage"
+}
+
+// Per FEATURES.md §2.1: case-insensitive `zh` prefix defaults to Chinese; everything else defaults to English.
+pub fn language_from_locale_tag(tag: str) -> Language {
+    let bytes: [u8] = tag
+    if bytes.len < 2u64 { return .En }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    let is_z = b0 == 122u8 || b0 == 90u8
+    let is_h = b1 == 104u8 || b1 == 72u8
+    if is_z && is_h { .Zh } else { .En }
+}
+
+pub fn is_chinese_win_lang_id(lang_id: u16) -> bool {
+    (lang_id & WIN_PRIMARY_LANG_MASK) == WIN_LANG_CHINESE
+}
+
+pub fn detect_posix_language() -> Language needs { std.sys.Env } {
+    let locale = std.sys.Env.var_non_empty("LC_ALL")
+        ?? std.sys.Env.var_non_empty("LC_MESSAGES")
+        ?? std.sys.Env.var_non_empty("LANG")
+        ?? ""
+    if locale == "C" || locale == "POSIX" {
+        return .En
+    }
+    if std.sys.Env.var("LANGUAGE") is .Some(languages) {
+        let bytes: [u8] = languages
+        let start = 0u64
+        while start < bytes.len && bytes[start] == 58u8 {
+            start += 1u64
+        }
+        if start < bytes.len {
+            let tail: view str = languages[start..bytes.len]
+            return language_from_locale_tag(tail)
+        }
+    }
+    language_from_locale_tag(locale)
+}
+
+pub fn detect_system_language() -> Language
+    needs { std.sys.Env, DarwinLocaleSys, WinLocaleSys } {
+    if std.os.target() is .Windows {
+        if is_chinese_win_lang_id(WinLocaleSys.user_ui_language()) { .Zh } else { .En }
+    } else if std.os.target() is .MacOs {
+        let languages = DarwinLocaleSys.preferred_languages()
+        if languages == 0u64 { return .En }
+        defer DarwinLocaleSys.cf_release(languages)
+        if DarwinLocaleSys.array_count(languages) <= 0i64 { return .En }
+        let first = DarwinLocaleSys.array_at(languages, 0i64)
+        if first == 0u64 { return .En }
+        let buf: [u8; 128] = [0u8; 128]
+        if DarwinLocaleSys.string_utf8(first, mut buf, 128i64, CF_STRING_ENCODING_UTF8) == 0u8 {
+            return .En
+        }
+        let len = std.bytes.find_byte(buf, 0u64, 128u64, 0u8)
+        let tag = std.text.from_utf8_slice(buf[0u64..len]) ?? return .En
+        language_from_locale_tag(tag)
+    } else {
+        detect_posix_language()
+    }
+}

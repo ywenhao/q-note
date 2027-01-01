@@ -1,0 +1,279 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood Vector Icons & Q Mark (zero-allocation canvas painting)
+// Guarantees icons never render as missing-glyph tofu boxes on any OS (FEATURES.md §3.3, §15).
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum IconKind {
+    Pin
+    PinOff
+    Minimize
+    Close
+    Plus
+    Trash
+    Settings
+    Languages
+    Edit
+    Palette
+    Copy
+    ChevronLeft
+    ChevronRight
+    Check
+    Image
+    File
+    Folder
+    Link
+    ZoomIn
+    ZoomOut
+    ResetView
+    ResizeHandle
+    Refresh
+    Download
+    ExternalLink
+}
+
+pub fn rgba_color(hex: u32, alpha: f32) -> ui.Color {
+    ui.Color.srgb(
+        ((hex >> 16u32) & 255u32).to_u8(),
+        ((hex >> 8u32) & 255u32).to_u8(),
+        (hex & 255u32).to_u8(),
+        alpha,
+    )
+}
+
+pub fn rgb_color(hex: u32) -> ui.Color {
+    rgba_color(hex, 1.0)
+}
+
+fn c_pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt { x, y }
+}
+
+fn icon_stroke(c: ui.canvas.Ctx, ink: ui.Color, mul: f32) -> ui.canvas.StrokeStyle {
+    let k = c.bounds.w / 24.0
+    ui.canvas.StrokeStyle { ink, width: std.num.max(1.2f32, 1.9 * k * mul) }
+}
+
+fn seg(mut c: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(c_pt(x0 * k, y0 * k), c_pt(x1 * k, y1 * k), st)
+}
+
+fn poly(mut c: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, pts: [f32]) {
+    let i = 2u64
+    while i + 1u64 < pts.len {
+        seg(mut c, k, st, pts[i - 2u64], pts[i - 1u64], pts[i], pts[i + 1u64])
+        i += 2u64
+    }
+}
+
+// Draws the official Q Note brand mark matching app-icon.svg:
+// #ffd150 yellow circle + bold #18212f Q ring with diagonal tail.
+@budget(max_heap_allocs: 0)
+pub fn paint_q_mark(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let sz = if w < h { w } else { h }
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let r_bg = sz * 0.48
+    let bg_col = rgb_color(COLOR_APP_BG)
+    let fg_col = rgb_color(COLOR_Q_DARK)
+
+    // Filled yellow circle using a 28-segment triangle fan (zero heap allocations).
+    let steps = 28u64
+    let two_pi = 6.2831853f32
+    let center = c_pt(cx, cy)
+    let prev = c_pt(cx + r_bg, cy)
+    for i in 1u64..=steps {
+        let ang = two_pi * i.to_f32() / steps.to_f32()
+        let curr = c_pt(cx + r_bg * std.f32.cos(ang), cy + r_bg * std.f32.sin(ang))
+        c.tri_solid(center, prev, curr, bg_col, 0u32)
+        prev = curr
+    }
+
+    // Thick dark Q ring matching app-icon.svg proportions (outer ~27%, stroke ~12.5% of diameter).
+    let ring_r = sz * 0.215
+    let ring_w = std.num.max(1.8f32, sz * 0.13)
+    let ring_st = ui.canvas.StrokeStyle { ink: fg_col, width: ring_w }
+    c.arc(center, ring_r, 0.0, two_pi, ring_st)
+
+    // Crisp Q tail extending down-right from lower-right quadrant of the ring.
+    let tail_st = ui.canvas.StrokeStyle { ink: fg_col, width: std.num.max(1.8f32, sz * 0.125) }
+    c.line(
+        c_pt(cx + sz * 0.10, cy + sz * 0.11),
+        c_pt(cx + sz * 0.30, cy + sz * 0.27),
+        tail_st,
+    )
+}
+
+pub fn q_mark_view<Msg>(mut v: ui.View<Msg>, key: str, size: f32) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        paint_q_mark(mut c)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn paint_icon(mut c: ui.canvas.Ctx, kind: IconKind, ink: ui.Color) {
+    let k = c.bounds.w / 24.0
+    let st = icon_stroke(c, ink, 1.0)
+    match kind {
+        .Pin => {
+            let head: [f32; 12] = [9.0, 3.0, 15.0, 3.0, 14.0, 10.0, 18.0, 14.0, 6.0, 14.0, 10.0, 10.0]
+            poly(mut c, k, st, head)
+            seg(mut c, k, st, 10.0, 10.0, 9.0, 3.0)
+            seg(mut c, k, st, 12.0, 14.0, 12.0, 21.0)
+        }
+        .PinOff => {
+            let head: [f32; 10] = [9.0, 3.0, 15.0, 3.0, 14.0, 10.0, 18.0, 14.0, 6.0, 14.0]
+            poly(mut c, k, st, head)
+            seg(mut c, k, st, 12.0, 14.0, 12.0, 21.0)
+            seg(mut c, k, st, 3.0, 3.0, 21.0, 21.0)
+        }
+        .Minimize => {
+            seg(mut c, k, st, 5.0, 12.0, 19.0, 12.0)
+        }
+        .Close => {
+            seg(mut c, k, st, 6.0, 6.0, 18.0, 18.0)
+            seg(mut c, k, st, 18.0, 6.0, 6.0, 18.0)
+        }
+        .Plus => {
+            seg(mut c, k, st, 12.0, 4.0, 12.0, 20.0)
+            seg(mut c, k, st, 4.0, 12.0, 20.0, 12.0)
+        }
+        .Trash => {
+            seg(mut c, k, st, 3.0, 6.0, 21.0, 6.0)
+            let cap: [f32; 8] = [9.0, 6.0, 9.0, 3.5, 15.0, 3.5, 15.0, 6.0]
+            poly(mut c, k, st, cap)
+            let bin: [f32; 8] = [6.0, 6.0, 7.0, 20.5, 17.0, 20.5, 18.0, 6.0]
+            poly(mut c, k, st, bin)
+            seg(mut c, k, st, 10.0, 10.0, 10.0, 17.0)
+            seg(mut c, k, st, 14.0, 10.0, 14.0, 17.0)
+        }
+        .Settings => {
+            let ctr = c_pt(12.0 * k, 12.0 * k)
+            c.arc(ctr, 3.2 * k, 0.0, 6.2831853, st)
+            c.arc(ctr, 6.8 * k, 0.0, 6.2831853, st)
+            let tooth = icon_stroke(c, ink, 1.15)
+            seg(mut c, k, tooth, 12.0, 2.2, 12.0, 4.8)
+            seg(mut c, k, tooth, 12.0, 19.2, 12.0, 21.8)
+            seg(mut c, k, tooth, 2.2, 12.0, 4.8, 12.0)
+            seg(mut c, k, tooth, 19.2, 12.0, 21.8, 12.0)
+            seg(mut c, k, tooth, 5.2, 5.2, 7.0, 7.0)
+            seg(mut c, k, tooth, 17.0, 17.0, 18.8, 18.8)
+            seg(mut c, k, tooth, 18.8, 5.2, 17.0, 7.0)
+            seg(mut c, k, tooth, 7.0, 17.0, 5.2, 18.8)
+        }
+        .Languages => {
+            seg(mut c, k, st, 3.0, 6.0, 12.0, 6.0)
+            seg(mut c, k, st, 7.5, 3.0, 7.5, 6.0)
+            seg(mut c, k, st, 10.5, 6.0, 4.5, 14.0)
+            seg(mut c, k, st, 5.0, 8.5, 11.0, 14.0)
+            let a_pts: [f32; 6] = [13.0, 20.0, 17.0, 10.0, 21.0, 20.0]
+            poly(mut c, k, st, a_pts)
+            seg(mut c, k, st, 14.5, 17.0, 19.5, 17.0)
+        }
+        .Edit => {
+            let pen: [f32; 14] = [4.0, 16.0, 16.5, 3.5, 20.5, 7.5, 8.0, 20.0, 3.5, 20.5, 4.0, 16.0, 8.0, 20.0]
+            poly(mut c, k, st, pen)
+        }
+        .Palette => {
+            let ctr = c_pt(12.0 * k, 12.0 * k)
+            c.arc(ctr, 8.5 * k, 0.0, 6.2831853, st)
+            let dot = icon_stroke(c, ink, 1.4)
+            seg(mut c, k, dot, 8.0, 10.0, 8.2, 10.0)
+            seg(mut c, k, dot, 12.0, 7.5, 12.2, 7.5)
+            seg(mut c, k, dot, 16.0, 10.0, 16.2, 10.0)
+            seg(mut c, k, dot, 15.0, 15.0, 15.2, 15.0)
+        }
+        .Copy => {
+            let front: [f32; 10] = [9.0, 9.0, 20.0, 9.0, 20.0, 20.0, 9.0, 20.0, 9.0, 9.0]
+            poly(mut c, k, st, front)
+            let back: [f32; 8] = [6.0, 15.0, 4.0, 15.0, 4.0, 4.0, 15.0, 4.0]
+            poly(mut c, k, st, back)
+            seg(mut c, k, st, 15.0, 4.0, 15.0, 6.0)
+        }
+        .ChevronLeft => {
+            let p: [f32; 6] = [15.0, 5.0, 8.0, 12.0, 15.0, 19.0]
+            poly(mut c, k, st, p)
+        }
+        .ChevronRight => {
+            let p: [f32; 6] = [9.0, 5.0, 16.0, 12.0, 9.0, 19.0]
+            poly(mut c, k, st, p)
+        }
+        .Check => {
+            let p: [f32; 6] = [4.5, 12.5, 9.8, 17.8, 19.5, 6.5]
+            poly(mut c, k, st, p)
+        }
+        .Image => {
+            let frame: [f32; 10] = [3.5, 4.5, 20.5, 4.5, 20.5, 19.5, 3.5, 19.5, 3.5, 4.5]
+            poly(mut c, k, st, frame)
+            let mtn: [f32; 8] = [4.5, 17.5, 9.5, 12.5, 13.5, 16.0, 19.5, 10.5]
+            poly(mut c, k, st, mtn)
+            c.arc(c_pt(8.5 * k, 8.8 * k), 1.5 * k, 0.0, 6.2831853, st)
+        }
+        .File => {
+            let box_p: [f32; 12] = [5.5, 2.5, 14.0, 2.5, 19.0, 7.5, 19.0, 21.5, 5.5, 21.5, 5.5, 2.5]
+            poly(mut c, k, st, box_p)
+            let fold: [f32; 6] = [14.0, 2.5, 14.0, 7.5, 19.0, 7.5]
+            poly(mut c, k, st, fold)
+        }
+        .Folder => {
+            let f: [f32; 14] = [2.5, 5.5, 9.5, 5.5, 12.0, 8.0, 21.5, 8.0, 21.5, 19.5, 2.5, 19.5, 2.5, 5.5]
+            poly(mut c, k, st, f)
+        }
+        .Link => {
+            let l1: [f32; 8] = [10.0, 14.0, 6.5, 17.5, 4.5, 15.5, 8.0, 12.0]
+            let l2: [f32; 8] = [14.0, 10.0, 17.5, 6.5, 19.5, 8.5, 16.0, 12.0]
+            poly(mut c, k, st, l1)
+            poly(mut c, k, st, l2)
+            seg(mut c, k, st, 9.0, 15.0, 15.0, 9.0)
+        }
+        .ZoomIn => {
+            c.arc(c_pt(10.5 * k, 10.5 * k), 6.5 * k, 0.0, 6.2831853, st)
+            seg(mut c, k, st, 15.5, 15.5, 20.5, 20.5)
+            seg(mut c, k, st, 10.5, 7.5, 10.5, 13.5)
+            seg(mut c, k, st, 7.5, 10.5, 13.5, 10.5)
+        }
+        .ZoomOut => {
+            c.arc(c_pt(10.5 * k, 10.5 * k), 6.5 * k, 0.0, 6.2831853, st)
+            seg(mut c, k, st, 15.5, 15.5, 20.5, 20.5)
+            seg(mut c, k, st, 7.5, 10.5, 13.5, 10.5)
+        }
+        .ResetView => {
+            c.arc(c_pt(12.0 * k, 12.0 * k), 7.5 * k, 0.7, 5.8, st)
+            let arr: [f32; 6] = [4.0, 5.0, 4.5, 10.5, 10.0, 10.0]
+            poly(mut c, k, st, arr)
+        }
+        .ResizeHandle => {
+            seg(mut c, k, st, 5.0, 9.5, 19.0, 9.5)
+            seg(mut c, k, st, 8.0, 14.5, 16.0, 14.5)
+        }
+        .Refresh => {
+            c.arc(c_pt(12.0 * k, 12.0 * k), 7.2 * k, 0.4, 5.5, st)
+            let arr: [f32; 6] = [15.5, 4.0, 19.5, 6.5, 16.5, 10.0]
+            poly(mut c, k, st, arr)
+        }
+        .Download => {
+            seg(mut c, k, st, 12.0, 3.5, 12.0, 15.5)
+            let arr: [f32; 6] = [7.5, 11.5, 12.0, 16.0, 16.5, 11.5]
+            poly(mut c, k, st, arr)
+            let tray: [f32; 8] = [4.0, 16.0, 4.0, 20.0, 20.0, 20.0, 20.0, 16.0]
+            poly(mut c, k, st, tray)
+        }
+        .ExternalLink => {
+            let box_p: [f32; 10] = [14.0, 14.0, 14.0, 20.0, 4.0, 20.0, 4.0, 10.0, 10.0, 10.0]
+            poly(mut c, k, st, box_p)
+            let arr: [f32; 6] = [14.0, 4.0, 20.0, 4.0, 20.0, 10.0]
+            poly(mut c, k, st, arr)
+            seg(mut c, k, st, 11.0, 13.0, 20.0, 4.0)
+        }
+    }
+}
+
+pub fn icon_view<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        paint_icon(mut c, kind, ink)
+    }
+}

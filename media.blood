@@ -1,0 +1,179 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood Image Decoder (PNG, JPEG, GIF, WebP, BMP, SVG) & Data URL Codec
+// Implements FEATURES.md §6.3, §7 and ATTACH-001/008/013.
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum MediaError {
+    MalformedDataUrl
+    DecodeFailed { message: str }
+    IoFailed { message: str }
+    NetworkFailed { message: str }
+}
+
+pub struct DecodedImage {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+pub fn encode_data_url(mime: str, bytes: [u8]) -> str {
+    let b64 = std.enc.base64_str(bytes, .Standard)
+    "data:$mime;base64,$b64"
+}
+
+pub fn decode_data_url(url: str) -> (str, Vec<u8>) fails { MediaError } {
+    if !starts_with_ignore_ascii_case(url, "data:") {
+        fail MediaError.MalformedDataUrl
+    }
+    let comma_idx = url.find(",") catch {
+        std.NotFound {} => fail MediaError.MalformedDataUrl
+    }
+    let meta: view str = url[5u64..comma_idx]
+    let payload: view str = url[(comma_idx + 1u64)..url.len()]
+    let is_b64 = ends_with_ignore_ascii_case(meta, ";base64")
+    let mime: str = if is_b64 {
+        meta[0u64..(meta.len() - 7u64)].clone()
+    } else {
+        meta.to_owned()
+    }
+    if is_b64 {
+        let pbytes: [u8] = payload
+        let decoded = std.enc.base64_decode_vec(pbytes, .Standard) catch {
+            std.Malformed { .. } => fail MediaError.MalformedDataUrl
+        }
+        (move mime, move decoded)
+    } else {
+        let decoded = std.enc.percent_decode_bytes(payload) catch {
+            std.Malformed { .. } => fail MediaError.MalformedDataUrl
+        }
+        (move mime, move decoded)
+    }
+}
+
+priv fn ends_with_ignore_ascii_case(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    if sb.len < xb.len { return false }
+    let off = sb.len - xb.len
+    for i in 0u64..xb.len {
+        let a = sb[off + i]
+        let b = xb[i]
+        let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl { return false }
+    }
+    true
+}
+
+priv fn looks_like_svg(bytes: [u8]) -> bool {
+    let limit = std.num.min(bytes.len, 256u64)
+    let prefix = std.text.from_utf8_slice(bytes[0u64..limit]) ?? return false
+    let low = ascii_lower_str(prefix)
+    low.contains("<svg")
+}
+
+// Decodes PNG, JPEG, GIF, WebP, BMP (via pure-Blood `image`) and SVG (via pure-Blood `svg`).
+pub fn decode_image_bytes(bytes: [u8]) -> DecodedImage fails { MediaError } {
+    if bytes.len == 0u64 {
+        fail MediaError.DecodeFailed { message: "empty image bytes" }
+    }
+    if looks_like_svg(bytes) {
+        let surf = svg.render(bytes, 512u64, 512u64) catch {
+            _ => fail MediaError.DecodeFailed { message: "invalid svg" }
+        }
+        return DecodedImage {
+            width: surf.width,
+            height: surf.height,
+            rgba: move surf.pixels,
+        }
+    }
+    let decoded = image.decode(bytes, image.Caps.default()) catch {
+        _ => fail MediaError.DecodeFailed { message: "unsupported or corrupt image" }
+    }
+    DecodedImage {
+        width: decoded.w.to_u64(),
+        height: decoded.h.to_u64(),
+        rgba: move decoded.pixels,
+    }
+}
+
+pub fn is_http_url(value: str) -> bool {
+    let low = ascii_lower_str(value.trim())
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+pub fn decode_local_or_data_image(value: str) -> DecodedImage
+    needs { std.sys.Fs } fails { MediaError } {
+    let trimmed = value.trim()
+    if ascii_lower_str(trimmed).starts_with("data:") {
+        let (_mime, bytes) = decode_data_url(trimmed)?
+        return decode_image_bytes(bytes.view_of())?
+    }
+    let bytes = std.sys.Fs.read(trimmed) catch {
+        std.sys.IoError { kind, path } => fail MediaError.IoFailed { message: "$path: ${kind.message()}" }
+    }
+    decode_image_bytes(bytes.view_of())?
+}
+
+pub fn decode_attachment_image_local(att: NoteAttachment) -> DecodedImage
+    needs { std.sys.Fs } fails { MediaError } {
+    match att.source {
+        .Data => {
+            let (_mime, bytes) = decode_data_url(att.value)?
+            decode_image_bytes(bytes.view_of())?
+        }
+        .Path => {
+            let bytes = std.sys.Fs.read(att.value) catch {
+                std.sys.IoError { kind, path } => fail MediaError.IoFailed { message: "$path: ${kind.message()}" }
+            }
+            decode_image_bytes(bytes.view_of())?
+        }
+        .Url => fail MediaError.NetworkFailed { message: "URL image requires async HTTP fetch" }
+    }
+}
+
+// Reads a local image file and embeds it as a `data:<mime>;base64,...` NoteAttachment (ATTACH-001).
+pub fn embed_local_image_file(
+    path: str,
+    id: str,
+    created_at: i64,
+) -> NoteAttachment needs { std.sys.Fs } fails { MediaError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: p } => fail MediaError.IoFailed { message: "$p: ${kind.message()}" }
+    }
+    // Validate decodability so corrupt images fail loudly instead of silently embedding broken data (ATTACH-002).
+    let _ = decode_image_bytes(bytes.view_of())?
+    let ext = file_extension_lower(path)
+    let mime = mime_for_image_ext(ext)
+    let data_url = encode_data_url(mime, bytes.view_of())
+    let fname = last_path_segment(path)
+    NoteAttachment {
+        id: id.clone(),
+        kind: .Image,
+        source: .Data,
+        value: move data_url,
+        name: if fname.is_empty() { .None } else { .Some(fname) },
+        created_at,
+    }
+}
+
+// Wraps raw clipboard PNG bytes into an embedded PNG NoteAttachment (ATTACH-008).
+pub fn embed_clipboard_png(
+    png_bytes: [u8],
+    id: str,
+    created_at: i64,
+) -> NoteAttachment fails { MediaError } {
+    let _ = decode_image_bytes(png_bytes)?
+    let data_url = encode_data_url("image/png", png_bytes)
+    NoteAttachment {
+        id: id.clone(),
+        kind: .Image,
+        source: .Data,
+        value: move data_url,
+        name: .Some("clipboard.png"),
+        created_at,
+    }
+}

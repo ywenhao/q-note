@@ -1,0 +1,501 @@
+namespace q_note
+
+// ============================================================================
+// Full Application State Machine, Updater, Draft, Dock, Tray & Headless UI Tests
+// Maps to docs/TEST_CASES.md: BOOT, WIN, MAIN, CARD, MENU, EDIT, ATTACH,
+// PREVIEW, SETTINGS, IMPORT, UPDATE, DRAFT, TRAY, DOCK, CROSS.
+// ============================================================================
+
+priv fn make_app_test_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let root = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+    let dir = "$root/q-note-app-$tag-${std.time.wall_ns()}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn clean_app_test_dir(dir: str) needs { std.sys.Fs } {
+    let db = "$dir/q-note.db"
+    let _ = try std.sys.Fs.remove(db)
+    let _ = try std.sys.Fs.remove("$db-wal")
+    let _ = try std.sys.Fs.remove("$db-shm")
+    let _ = try std.sys.Fs.remove("$dir/export.json")
+    let _ = try std.sys.Fs.remove("$dir/import.json")
+    let _ = try std.sys.Fs.remove("$dir/sample.png")
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+priv fn sample_png_bytes() -> Vec<u8> {
+    let px: Vec<u8> = [255u8, 209u8, 80u8, 255u8]
+    image.png_encode(image.Image { w: 1u32, h: 1u32, pixels: move px }) ?? Vec.new<u8>()
+}
+
+priv fn boot_test_app(
+    db_path: str,
+    sys_lang: Language,
+    now_ms: i64,
+    fault: DbFaultStage,
+) -> AppState
+    needs { std.sys.Fs, std.sys.Env, AutoStartHost, TrayHost } {
+    boot_app_state(
+        db_path,
+        [],
+        sys_lang,
+        ScreenRect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 },
+        1.0,
+        now_ms,
+        fault,
+    )
+}
+
+test "BOOT-001..005 & WIN-001..007: boot, autostart sync, topmost persist-first, resize debounce, close hides" {
+    provide {
+        std.sys.Host,
+        AutoStartHost.Memory,
+        DesktopOps.Memory,
+        TrayHost.Memory,
+        UpdateTransport.Memory,
+    } {
+        let dir = make_app_test_dir("boot")
+        defer clean_app_test_dir(dir)
+        let db_path = "$dir/q-note.db"
+
+        // OS reports autostart enabled -> boot reflects real OS truth (SETTINGS-002).
+        MemoryAutoStartCtrl.set_system_state(true)
+        let s = boot_test_app(db_path, .Zh, 10_000i64, .None)
+        assert s.settings.language == .Zh
+        assert s.settings.auto_start
+        assert !s.settings.always_on_top
+        assert s.main_w == MAIN_DEFAULT_W && s.main_h == MAIN_DEFAULT_H
+        assert s.main_x == 1920.0 - MAIN_DEFAULT_W - 40.0
+
+        // WIN-004 / SETTINGS-006: topmost failure must NOT flip visible state.
+        s.storage.inject_once(.Commit)
+        dispatch_msg(mut s, .ToggleAlwaysOnTop)
+        assert !s.settings.always_on_top
+        assert s.toast.is_some()
+
+        // Succeeding topmost toggle persists and syncs tray.
+        dispatch_msg(mut s, .ToggleAlwaysOnTop)
+        assert s.settings.always_on_top
+        assert MemoryTrayCtrl.update_count() >= 2u64
+
+        // WIN-002: resize clamps to [300..1000]x[450..800] and persists after 300ms debounce.
+        dispatch_msg(mut s, .ResizeWindow { target: .Main, w: 520.0, h: 640.0, now_ms: 10_100i64 })
+        assert s.main_w == 520.0 && s.main_h == 640.0
+        assert s.window_save_dirty
+        dispatch_msg(mut s, .Tick { now_ms: 10_399i64 })
+        assert s.window_save_dirty
+        dispatch_msg(mut s, .Tick { now_ms: 10_400i64 })
+        assert !s.window_save_dirty
+
+        // WIN-007: closing main window only hides it; app does NOT quit.
+        dispatch_msg(mut s, .CloseMainWindow)
+        assert !s.main_visible
+        assert !s.quit_requested
+
+        // BOOT-005: boot with load fault shows error toast and remains usable.
+        let s_fault = boot_test_app(db_path, .En, 20_000i64, .LoadNotes)
+        assert s_fault.toast.is_some()
+        assert s_fault.notes.is_empty()
+    }
+}
+
+test "EDIT-001..014, ATTACH-001..014, CARD-009..015, MENU-001..004: full note lifecycle" {
+    provide {
+        std.sys.Host,
+        AutoStartHost.Memory,
+        DesktopOps.Memory,
+        TrayHost.Memory,
+        UpdateTransport.Memory,
+    } {
+        let dir = make_app_test_dir("edit")
+        defer clean_app_test_dir(dir)
+        let db_path = "$dir/q-note.db"
+        let png_path = "$dir/sample.png"
+        std.sys.Fs.write(png_path, sample_png_bytes()) catch { _ => { assert false; return } }
+
+        let s = boot_test_app(db_path, .En, 10_000i64, .None)
+
+        // Open new editor & saving empty draft closes cleanly without creating empty note (EDIT-008).
+        dispatch_msg(mut s, .OpenNewNote)
+        assert s.editor.open
+        dispatch_msg(mut s, .EditorSave { now_ms: 10_050i64 })
+        assert !s.editor.open
+        assert s.notes.is_empty()
+
+        // Reopen editor and attach local image file + clipboard PNG + manual URL.
+        dispatch_msg(mut s, .OpenNewNote)
+        assert s.editor.open
+        MemoryDesktopOpsCtrl.set_next_images(.Some([png_path.clone()]))
+        dispatch_msg(mut s, .EditorPickImages { now_ms: 10_060i64 })
+        assert s.editor.draft.attachments.len() == 1u64
+        assert s.editor.draft.attachments[0u64].source == .Data
+
+        MemoryDesktopOpsCtrl.set_clipboard_png(.Some(sample_png_bytes()))
+        dispatch_msg(mut s, .EditorPasteClipboardImage { now_ms: 10_070i64 })
+        assert s.editor.draft.attachments.len() == 2u64
+
+        dispatch_msg(mut s, .EditorMediaInputChanged { value: "https://example.com/pic.webp" })
+        dispatch_msg(mut s, .EditorAddManualMedia { now_ms: 10_080i64 })
+        assert s.editor.draft.attachments.len() == 3u64
+        assert s.editor.media_input.is_empty()
+
+        // Remove 2nd attachment without opening preview (ATTACH-009).
+        let rm_id = s.editor.draft.attachments[1u64].id.clone()
+        dispatch_msg(mut s, .EditorRemoveAttachment { att_id: rm_id })
+        assert s.editor.draft.attachments.len() == 2u64
+        assert !s.preview.open
+
+        // Set color, toggle pinned, enter content, save.
+        dispatch_msg(mut s, .EditorSetColor { color: "#d0ebff" })
+        dispatch_msg(mut s, .EditorTogglePinned)
+        dispatch_msg(mut s, .EditorContentChanged { text: "First note body" })
+
+        // Inject DB fault during save -> editor MUST remain open with draft intact (EDIT-011).
+        s.storage.inject_once(.Commit)
+        dispatch_msg(mut s, .EditorSave { now_ms: 10_100i64 })
+        assert s.editor.open
+        assert s.notes.is_empty()
+
+        // Real save succeeds and closes editor.
+        dispatch_msg(mut s, .EditorSave { now_ms: 10_120i64 })
+        assert !s.editor.open
+        assert s.notes.len() == 1u64
+        assert s.notes[0u64].pinned
+        assert s.notes[0u64].color == "#d0ebff"
+        assert s.notes[0u64].attachments.len() == 2u64
+
+        let nid = s.notes[0u64].id.clone()
+
+        // Card hover action bar delayed close (150ms) and cancel on re-enter (CARD-011).
+        dispatch_msg(mut s, .OpenActionBar { note_id: nid.clone() })
+        assert s.action_bar_note_id == nid
+        dispatch_msg(mut s, .ScheduleCloseActionBar { note_id: nid.clone(), now_ms: 10_200i64 })
+        dispatch_msg(mut s, .Tick { now_ms: 10_300i64 })
+        assert s.action_bar_note_id == nid
+        dispatch_msg(mut s, .CancelCloseActionBar)
+        dispatch_msg(mut s, .Tick { now_ms: 10_500i64 })
+        assert s.action_bar_note_id == nid
+        dispatch_msg(mut s, .ScheduleCloseActionBar { note_id: nid.clone(), now_ms: 10_500i64 })
+        dispatch_msg(mut s, .Tick { now_ms: 10_650i64 })
+        assert s.action_bar_note_id.is_empty()
+
+        // Card color change & context menu copy/pin/delete (CARD-012, MENU-001..004).
+        dispatch_msg(mut s, .SetNoteColor { note_id: nid.clone(), color: "#b2f2bb" })
+        assert s.notes[0u64].color == "#b2f2bb"
+
+        dispatch_msg(mut s, .OpenCardMenu { note_id: nid.clone(), x: 20.0, y: 40.0 })
+        assert s.card_menu.open
+        dispatch_msg(mut s, .CopyNote { note_id: nid.clone(), from_body: true, now_ms: 10_700i64 })
+        assert s.pending_clipboard_write == .Some("First note body")
+
+        // Delete all confirm modal.
+        dispatch_msg(mut s, .OpenConfirmDeleteAll)
+        assert s.modal == .ConfirmDeleteAll
+        dispatch_msg(mut s, .ConfirmDeleteAll)
+        assert s.modal == .None
+        assert s.notes.is_empty()
+    }
+}
+
+test "PREVIEW-012/013, SETTINGS-001..010, IMPORT/EXPORT: preview, autostart rollback, export/import" {
+    provide {
+        std.sys.Host,
+        AutoStartHost.Memory,
+        DesktopOps.Memory,
+        TrayHost.Memory,
+        UpdateTransport.Memory,
+    } {
+        let dir = make_app_test_dir("settings")
+        defer clean_app_test_dir(dir)
+        let db_path = "$dir/q-note.db"
+        let exp_path = "$dir/export.json"
+
+        let s = boot_test_app(db_path, .Zh, 50_000i64, .None)
+
+        // Create a note so export has data.
+        dispatch_msg(mut s, .OpenNewNote)
+        dispatch_msg(mut s, .EditorContentChanged { text: "Export me" })
+        dispatch_msg(mut s, .EditorSave { now_ms: 50_100i64 })
+        assert s.notes.len() == 1u64
+
+        // Settings autostart toggle succeeds, then rolls back on OS failure (SETTINGS-004).
+        dispatch_msg(mut s, .OpenSettings)
+        assert s.modal == .Settings
+        dispatch_msg(mut s, .ToggleAutoStart)
+        assert s.settings.auto_start
+        MemoryAutoStartCtrl.set_fail_write(true)
+        dispatch_msg(mut s, .ToggleAutoStart)
+        assert s.settings.auto_start
+        MemoryAutoStartCtrl.set_fail_write(false)
+
+        // Version link opens exact blood-v tag URL (SETTINGS-009).
+        dispatch_msg(mut s, .OpenCurrentReleaseUrl)
+        assert MemoryDesktopOpsCtrl.opened_urls().len() == 1u64
+        assert MemoryDesktopOpsCtrl.opened_urls()[0u64] == release_tag_url(APP_VERSION)
+
+        // Export writes valid JSON; then clear notes and re-import.
+        MemoryDesktopOpsCtrl.set_next_export_path(.Some(exp_path.clone()))
+        dispatch_msg(mut s, .ExportData { now_ms: 50_200i64 })
+        assert std.sys.Fs.exists(exp_path) ?? false
+
+        dispatch_msg(mut s, .OpenConfirmDeleteAll)
+        dispatch_msg(mut s, .ConfirmDeleteAll)
+        assert s.notes.is_empty()
+
+        MemoryDesktopOpsCtrl.set_next_import_path(.Some(exp_path.clone()))
+        dispatch_msg(mut s, .ImportData { now_ms: 50_300i64 })
+        assert s.notes.len() == 1u64
+        assert s.notes[0u64].content == "Export me"
+
+        // Image preview interactions (zoom, pan, arrow cycle vs pan, reset, close).
+        let imgs: Vec<NoteAttachment> = [
+            NoteAttachment { id: "i1", kind: .Image, source: .Url, value: "https://x.test/1.png", created_at: 1i64 },
+            NoteAttachment { id: "i2", kind: .Image, source: .Url, value: "https://x.test/2.png", created_at: 2i64 },
+        ]
+        dispatch_msg(mut s, .OpenPreview { host: .Main, images: move imgs, index: 0u64 })
+        assert s.preview.open && s.preview.zoom_pct == 100i64
+        // At 100%, Right arrow cycles to next image!
+        dispatch_msg(mut s, .PreviewArrow { dx: 1i32, dy: 0i32, img_w: 200.0, img_h: 200.0, stage_w: 240.0, stage_h: 240.0 })
+        assert s.preview.index == 1u64
+        // Zoom in to 150%: Right arrow pans instead of cycling!
+        dispatch_msg(mut s, .PreviewZoom { up: true })
+        dispatch_msg(mut s, .PreviewZoom { up: true })
+        assert s.preview.zoom_pct == 150i64
+        dispatch_msg(mut s, .PreviewArrow { dx: 1i32, dy: 0i32, img_w: 200.0, img_h: 200.0, stage_w: 240.0, stage_h: 240.0 })
+        assert s.preview.index == 1u64
+        assert s.preview.pan_x != 0.0
+        dispatch_msg(mut s, .PreviewReset)
+        assert s.preview.zoom_pct == 100i64 && s.preview.pan_x == 0.0
+        dispatch_msg(mut s, .ClosePreview)
+        assert !s.preview.open
+    }
+}
+
+test "UPDATE-001..022 & DRAFT-004..010: full updater lifecycle, cancellation, SHA verify, draft restore" {
+    provide {
+        std.sys.Host,
+        AutoStartHost.Memory,
+        DesktopOps.Memory,
+        TrayHost.Memory,
+        UpdateTransport.Memory,
+    } {
+        let dir = make_app_test_dir("updater")
+        defer clean_app_test_dir(dir)
+        let db_path = "$dir/q-note.db"
+
+        let payload: [u8] = "fake-release-archive-bytes-for-q-note-0.3.1"
+        let sha = std.enc.hex_str(std.crypto.sha256(payload))
+        let rel = ReleaseInfo {
+            version: "0.3.1",
+            tag: "blood-v0.3.1",
+            notes: .Some("Bug fixes"),
+            release_url: release_tag_url("0.3.1"),
+            asset: .Some(UpdateAsset {
+                url: "https://github.com/ywenhao/q-note/releases/download/blood-v0.3.1/q-note.tar.xz",
+                size: payload.len,
+                sha256: sha.clone(),
+                format: "tar.xz",
+            }),
+        }
+        MemoryUpdateCtrl.set_releases([rel.clone_info()])
+        MemoryUpdateCtrl.set_download_chunks(.Some(payload.len), [payload[0u64..15u64].to_vec(), payload[15u64..payload.len].to_vec()])
+
+        let s = boot_test_app(db_path, .Zh, 100_000i64, .None)
+
+        // Manual check discovers v0.3.1.
+        dispatch_msg(mut s, .CheckUpdates { silent: false, now_ms: 100_100i64 })
+        assert s.update.available.is_some()
+
+        // Open dirty editor draft BEFORE triggering update -> must be saved & restored on next boot!
+        dispatch_msg(mut s, .OpenNewNote)
+        dispatch_msg(mut s, .EditorContentChanged { text: "Draft before update" })
+        dispatch_msg(mut s, .EditorSetColor { color: "#ffdeeb" })
+
+        // Installing phase cannot be cancelled (UPDATE-013).
+        s.update.phase = .Installing
+        s.modal = .UpdateProgress
+        dispatch_msg(mut s, .CancelUpdate)
+        dispatch_msg(mut s, .CancelModal)
+        assert s.update.phase == .Installing && s.modal == .UpdateProgress
+        s.update.phase = .Idle
+        s.modal = .None
+
+        // Bad SHA-256 aborts before install (UPDATE-014).
+        let bad_rel = rel.clone_info()
+        bad_rel.asset = .Some(UpdateAsset {
+            url: "https://github.com/ywenhao/q-note/releases/download/blood-v0.3.1/q-note.tar.xz",
+            size: payload.len,
+            sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            format: "tar.xz",
+        })
+        s.update.available = .Some(bad_rel)
+        dispatch_msg(mut s, .ConfirmInstallUpdate { now_ms: 100_200i64 })
+        assert MemoryUpdateCtrl.install_calls() == 0u64
+        assert s.update.phase == .Idle
+
+        // Valid release succeeds, saves dirty draft, installs, and requests relaunch!
+        s.update.available = .Some(rel)
+        dispatch_msg(mut s, .ConfirmInstallUpdate { now_ms: 100_300i64 })
+        assert MemoryUpdateCtrl.install_calls() == 1u64
+        assert MemoryUpdateCtrl.relaunch_calls() == 1u64
+        assert s.relaunch_requested
+
+        // Next boot restores the dirty draft; cancelling clears the record so a 3rd boot won't reopen it (DRAFT-004/005)!
+        let s2 = boot_test_app(db_path, .Zh, 200_000i64, .None)
+        assert s2.editor.open
+        assert s2.editor.draft.content == "Draft before update"
+        assert s2.editor.draft.color == "#ffdeeb"
+        dispatch_msg(mut s2, .EditorCancel)
+        assert !s2.editor.open
+
+        let s3 = boot_test_app(db_path, .Zh, 300_000i64, .None)
+        assert !s3.editor.open
+    }
+}
+
+test "DOCK-001..025 & TRAY-001..007: dock handoff, cancellation, snap, half-hide, tray quit flush" {
+    provide {
+        std.sys.Host,
+        AutoStartHost.Memory,
+        DesktopOps.Memory,
+        TrayHost.Memory,
+        UpdateTransport.Memory,
+    } {
+        let dir = make_app_test_dir("dock")
+        defer clean_app_test_dir(dir)
+        let db_path = "$dir/q-note.db"
+
+        let s = boot_test_app(db_path, .Zh, 10_000i64, .None)
+
+        // Collapse to dock -> main stays visible until native dock presents & fades in (DOCK-022..025).
+        dispatch_msg(mut s, .CollapseToDock { use_anchor: true, now_ms: 10_100i64 })
+        assert s.dock.mode
+        assert s.dock.visible
+        assert !s.dock.main_hidden
+        let g1 = s.dock.transition_gen
+
+        // Stale generation presentation ignored!
+        dispatch_msg(mut s, .DockNativePresented { gen: g1 - 1u64, now_ms: 10_110i64 })
+        assert !s.dock.fade_active
+
+        // Matching generation starts 180ms fade-in; completing fade hides main!
+        dispatch_msg(mut s, .DockNativePresented { gen: g1, now_ms: 10_120i64 })
+        assert s.dock.fade_active
+        dispatch_msg(mut s, .Tick { now_ms: 10_300i64 })
+        assert !s.dock.fade_active
+        assert s.dock.main_hidden
+
+        // Drag >= 4px to right edge -> snaps to Right edge and enters half-hidden (DOCK-006/008).
+        let sx = s.dock.x
+        let sy = s.dock.y
+        dispatch_msg(mut s, .DockPointerDown { screen_x: sx + 15.0, screen_y: sy + 15.0 })
+        dispatch_msg(mut s, .DockPointerMove { screen_x: 1905.0, screen_y: 300.0 })
+        assert s.dock.dragging
+        dispatch_msg(mut s, .DockPointerUp { screen_x: 1905.0, screen_y: 300.0, now_ms: 11_000i64 })
+        assert !s.dock.dragging
+        assert s.dock.edge == .Some(.Right)
+        assert s.dock.half_hidden
+
+        // Hover reveals full ball; leaving returns to half-hidden.
+        dispatch_msg(mut s, .DockHoverEnter)
+        assert !s.dock.half_hidden
+        dispatch_msg(mut s, .DockHoverLeave)
+        assert s.dock.half_hidden
+
+        // Click without drag (<4px) restores main window and remembers dock anchor for 5 min (DOCK-002/015)!
+        let cur_x = s.dock.x
+        let cur_y = s.dock.y
+        dispatch_msg(mut s, .DockPointerDown { screen_x: cur_x + 15.0, screen_y: cur_y + 15.0 })
+        dispatch_msg(mut s, .DockPointerUp { screen_x: cur_x + 16.0, screen_y: cur_y + 15.0, now_ms: 12_000i64 })
+        assert !s.dock.mode
+        assert s.main_visible
+        assert s.dock.anchor_cache.is_some()
+
+        // DOCK-016: returning to cached edge anchor waits exactly 500ms from first native presentation!
+        dispatch_msg(mut s, .CollapseToDock { use_anchor: true, now_ms: 12_500i64 })
+        let g2 = s.dock.transition_gen
+        dispatch_msg(mut s, .DockNativePresented { gen: g2, now_ms: 12_520i64 })
+        dispatch_msg(mut s, .Tick { now_ms: 12_700i64 }) // fade complete (180ms), main hidden
+        assert s.dock.main_hidden
+        dispatch_msg(mut s, .Tick { now_ms: 13_019i64 }) // 499ms since presentation -> still fully visible!
+        assert !s.dock.half_hidden
+        dispatch_msg(mut s, .Tick { now_ms: 13_020i64 }) // 500ms -> enters half-hidden!
+        assert s.dock.half_hidden
+
+        // DOCK-022..025: collapsing then immediately restoring BEFORE fade completes cancels cleanly!
+        dispatch_msg(mut s, .RestoreFromDock { keep_full: true, remember_anchor: true, now_ms: 13_100i64 })
+        dispatch_msg(mut s, .CollapseToDock { use_anchor: true, now_ms: 13_200i64 })
+        let g3 = s.dock.transition_gen
+        dispatch_msg(mut s, .DockNativePresented { gen: g3, now_ms: 13_210i64 })
+        dispatch_msg(mut s, .RestoreFromDock { keep_full: true, remember_anchor: false, now_ms: 13_250i64 })
+        dispatch_msg(mut s, .DockFadeFinished { gen: g3, now_ms: 13_400i64 })
+        assert !s.dock.mode && s.main_visible && !s.dock.main_hidden
+
+        // Tray language toggle & tray quit flush failure aborts quit (TRAY-006).
+        dispatch_msg(mut s, .TrayEvent { action: .ToggleLanguage, now_ms: 12_100i64 })
+        assert s.settings.language == .En
+
+        s.storage.inject_once(.Commit)
+        dispatch_msg(mut s, .TrayEvent { action: .Quit, now_ms: 12_200i64 })
+        assert !s.quit_requested
+
+        dispatch_msg(mut s, .TrayEvent { action: .Quit, now_ms: 12_300i64 })
+        assert s.quit_requested
+    }
+}
+
+test "HEADLESS-UI: Main, Editor, Dock, and DockMenu views lay out cleanly in ui.Scene" {
+    provide {
+        std.sys.Host,
+        AutoStartHost.Memory,
+        DesktopOps.Memory,
+        TrayHost.Memory,
+        UpdateTransport.Memory,
+    } {
+        let dir = make_app_test_dir("ui")
+        defer clean_app_test_dir(dir)
+        let db_path = "$dir/q-note.db"
+
+        let s = boot_test_app(db_path, .Zh, 10_000i64, .None)
+        dispatch_msg(mut s, .OpenNewNote)
+        dispatch_msg(mut s, .EditorContentChanged { text: "Headless UI card text" })
+        dispatch_msg(mut s, .EditorSave { now_ms: 10_050i64 })
+        assert s.notes.len() == 1u64
+
+        // Main window scene step.
+        let sh = ui.Window.headless(.Light)
+        let main_scene = ui.Scene.open<Msg>(2048u64, 300.0, 450.0)
+        let _ = main_scene.step_with(s, mut sh, ui.OutlineText {}) { st, mut v =>
+            draw_main_window(st, mut v, 10_100i64)
+        }
+        assert main_scene.frames >= 1u64
+
+        // Editor window scene step.
+        dispatch_msg(mut s, .OpenNewNote)
+        assert s.editor.open
+        let .Some(doc) = ui.SharedDocument.new(ui.key("t-doc"), "hello", ui.doc.HistoryLimit {}, 2u64) else {
+            assert false; return
+        }
+        let .Some(owner) = doc.mount(ui.key("t-pane"), 1u64) else {
+            assert false; return
+        }
+        let ed_scene = ui.Scene.open<Msg>(2048u64, 420.0, 520.0)
+        let _ = ed_scene.step_with(s, mut sh, ui.OutlineText {}) { st, mut v =>
+            draw_editor_window(st, mut v, doc, owner, 10_100i64)
+        }
+        assert ed_scene.frames >= 1u64
+
+        // Dock & DockMenu scene steps.
+        let dock_scene = ui.Scene.open<Msg>(256u64, 30.0, 30.0)
+        let _ = dock_scene.step_with(s, mut sh, ui.OutlineText {}) { st, mut v =>
+            draw_dock_window(st, mut v, 10_100i64)
+        }
+        assert dock_scene.frames >= 1u64
+        let menu_scene = ui.Scene.open<Msg>(256u64, 184.0, 148.0)
+        let _ = menu_scene.step_with(s, mut sh, ui.OutlineText {}) { st, mut v =>
+            draw_dock_menu_window(st, mut v, 10_100i64)
+        }
+        assert menu_scene.frames >= 1u64
+    }
+}

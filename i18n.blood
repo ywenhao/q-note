@@ -1,0 +1,301 @@
+namespace q_note
+
+// Complete bilingual string table matching FEATURES.md and src/i18n.ts.
+pub struct Strings {
+    pub add_image: str
+    pub add_media: str
+    pub always_off: str
+    pub always_on: str
+    pub app_title: str
+    pub auto_start_off: str
+    pub auto_start_on: str
+    pub auto_start_failed: str
+    pub auto_start_updated: str
+    pub cancel: str
+    pub check_update: str
+    pub checking_update: str
+    pub close_panel: str
+    pub color: str
+    pub confirm_delete_all: str
+    pub content_placeholder: str
+    pub copied: str
+    pub copy_failed: str
+    pub copy: str
+    pub delete: str
+    pub delete_all: str
+    pub delete_failed: str
+    pub delete_all_body: str
+    pub edit: str
+    pub editor_edit_title: str
+    pub editor_new_title: str
+    pub empty_action: str
+    pub empty_title: str
+    pub export_label: str
+    pub exported: str
+    pub export_failed: str
+    pub image_only: str
+    pub import_label: str
+    pub imported: str
+    pub import_failed: str
+    pub load_failed: str
+    pub target_language: str
+    pub media_placeholder: str
+    pub minimize: str
+    pub more_actions: str
+    pub new_note: str
+    pub next_image: str
+    pub no_notes_body: str
+    pub path_label: str
+    pub pin: str
+    pub pinned: str
+    pub previous_image: str
+    pub quit: str
+    pub remove_attachment: str
+    pub resize: str
+    pub reset_view: str
+    pub save: str
+    pub saved: str
+    pub save_failed: str
+    pub settings: str
+    pub settings_title: str
+    pub startup_setting: str
+    pub switch_language: str
+    pub switch_floating_ball: str
+    pub switch_main_window: str
+    pub unpin: str
+    pub update_available: str
+    pub update_check_failed: str
+    pub update_confirm: str
+    pub update_confirm_appimage: str
+    pub update_confirm_deb: str
+    pub update_confirm_default: str
+    pub update_confirm_rpm: str
+    pub update_download_failed: str
+    pub update_download_progress: str
+    pub update_downloading: str
+    pub update_install_failed: str
+    pub update_installing: str
+    pub update_installing_appimage: str
+    pub update_installing_package: str
+    pub update_none: str
+    pub update_open_release: str
+    pub update_prepare_failed: str
+    pub update_preparing: str
+    pub update_verify_failed: str
+    pub url_label: str
+    pub zoom_in: str
+    pub zoom_out: str
+    pub file_read_failed: str
+    pub image_load_failed: str
+}
+
+pub fn strings(lang: Language) -> Strings {
+    match lang {
+        .Zh => Strings {
+            add_image: "图片",
+            add_media: "添加",
+            always_off: "取消置顶",
+            always_on: "置顶",
+            app_title: "Q Note",
+            auto_start_off: "关闭开机自启动",
+            auto_start_on: "开机自启动",
+            auto_start_failed: "开机自启动设置失败",
+            auto_start_updated: "开机自启动已更新",
+            cancel: "取消",
+            check_update: "检查更新",
+            checking_update: "检查更新中",
+            close_panel: "关闭",
+            color: "颜色",
+            confirm_delete_all: "确认删除全部便签？",
+            content_placeholder: "写下要快速复制的内容...",
+            copied: "复制成功",
+            copy_failed: "复制失败",
+            copy: "复制",
+            delete: "删除",
+            delete_all: "全部删除",
+            delete_failed: "删除失败",
+            delete_all_body: "此操作会删除当前所有便签和附件，无法撤销。",
+            edit: "编辑",
+            editor_edit_title: "Q Note - 编辑",
+            editor_new_title: "Q Note - 新增",
+            empty_action: "新建便签",
+            empty_title: "还没有便签",
+            export_label: "导出",
+            exported: "导出完成",
+            export_failed: "导出失败",
+            image_only: "图片便签",
+            import_label: "导入",
+            imported: "导入完成",
+            import_failed: "导入失败",
+            load_failed: "加载数据失败",
+            target_language: "en",
+            media_placeholder: "网络图片 URL 或本地图片路径",
+            minimize: "最小化",
+            more_actions: "更多操作",
+            new_note: "新建",
+            next_image: "下一张",
+            no_notes_body: "点击新建保存第一条常用内容。",
+            path_label: "路径",
+            pin: "置顶",
+            pinned: "已置顶",
+            previous_image: "上一张",
+            quit: "退出",
+            remove_attachment: "移除附件",
+            resize: "调整大小",
+            reset_view: "重置视图",
+            save: "保存",
+            saved: "已保存",
+            save_failed: "保存失败",
+            settings: "设置",
+            settings_title: "设置",
+            startup_setting: "开机自启动",
+            switch_language: "切换语言",
+            switch_floating_ball: "切换悬浮球",
+            switch_main_window: "切换主界面",
+            unpin: "取消置顶",
+            update_available: "发现新版本",
+            update_check_failed: "检查更新失败",
+            update_confirm: "立即更新",
+            update_confirm_appimage: "将下载新版本并替换当前程序，保存数据后自动重启。",
+            update_confirm_deb: "将下载 deb 安装包，保存数据后安装时需输入系统密码，然后自动重启。",
+            update_confirm_default: "将下载并安装新版本，保存数据后自动重启。",
+            update_confirm_rpm: "将下载 rpm 安装包，保存数据后安装时需输入系统密码，然后自动重启。",
+            update_download_failed: "下载失败",
+            update_download_progress: "下载进度",
+            update_downloading: "下载中",
+            update_install_failed: "安装更新失败",
+            update_installing: "正在安装更新",
+            update_installing_appimage: "正在替换程序文件…",
+            update_installing_package: "请在弹出的窗口中输入系统密码",
+            update_none: "暂无更新",
+            update_open_release: "当前安装方式不支持应用内更新，已打开下载页面",
+            update_prepare_failed: "无法安全保存数据，已取消安装",
+            update_preparing: "正在保存数据",
+            update_verify_failed: "更新包校验失败",
+            url_label: "链接",
+            zoom_in: "放大",
+            zoom_out: "缩小",
+            file_read_failed: "读取文件失败",
+            image_load_failed: "图片加载失败",
+        }
+        .En => Strings {
+            add_image: "Image",
+            add_media: "Add",
+            always_off: "Unpin window",
+            always_on: "Pin window",
+            app_title: "Q Note",
+            auto_start_off: "Disable launch at login",
+            auto_start_on: "Launch at login",
+            auto_start_failed: "Launch setting failed",
+            auto_start_updated: "Launch setting updated",
+            cancel: "Cancel",
+            check_update: "Check for updates",
+            checking_update: "Checking for updates",
+            close_panel: "Close",
+            color: "Color",
+            confirm_delete_all: "Delete all notes?",
+            content_placeholder: "Write something quick to copy...",
+            copied: "Copied",
+            copy_failed: "Failed to copy",
+            copy: "Copy",
+            delete: "Delete",
+            delete_all: "Delete all",
+            delete_failed: "Failed to delete",
+            delete_all_body: "This will remove every note and attachment. It cannot be undone.",
+            edit: "Edit",
+            editor_edit_title: "Q Note - Edit",
+            editor_new_title: "Q Note - New",
+            empty_action: "New note",
+            empty_title: "No notes yet",
+            export_label: "Export",
+            exported: "Exported",
+            export_failed: "Export failed",
+            image_only: "Image note",
+            import_label: "Import",
+            imported: "Imported",
+            import_failed: "Import failed",
+            load_failed: "Failed to load notes",
+            target_language: "zh",
+            media_placeholder: "Image URL or local image path",
+            minimize: "Minimize",
+            more_actions: "More actions",
+            new_note: "New",
+            next_image: "Next image",
+            no_notes_body: "Create your first reusable note.",
+            path_label: "Path",
+            pin: "Pin",
+            pinned: "Pinned",
+            previous_image: "Previous image",
+            quit: "Quit",
+            remove_attachment: "Remove attachment",
+            resize: "Resize",
+            reset_view: "Reset view",
+            save: "Save",
+            saved: "Saved",
+            save_failed: "Failed to save",
+            settings: "Settings",
+            settings_title: "Settings",
+            startup_setting: "Launch at login",
+            switch_language: "Switch language",
+            switch_floating_ball: "Switch to Q icon",
+            switch_main_window: "Switch to main window",
+            unpin: "Unpin",
+            update_available: "Update available",
+            update_check_failed: "Update check failed",
+            update_confirm: "Update now",
+            update_confirm_appimage: "The new version will be downloaded and replace the current app. Your data will be saved before the app restarts.",
+            update_confirm_deb: "The deb package will be downloaded. Your data will be saved first, then you will be asked for your system password to install.",
+            update_confirm_default: "The new version will be downloaded and installed. Your data will be saved before the app restarts.",
+            update_confirm_rpm: "The rpm package will be downloaded. Your data will be saved first, then you will be asked for your system password to install.",
+            update_download_failed: "Download failed",
+            update_download_progress: "Download progress",
+            update_downloading: "Downloading",
+            update_install_failed: "Failed to install update",
+            update_installing: "Installing update",
+            update_installing_appimage: "Replacing app files…",
+            update_installing_package: "Enter your system password in the prompt",
+            update_none: "No updates",
+            update_open_release: "In-app updates are not available for this install type. Opened the download page.",
+            update_prepare_failed: "Could not secure app data; installation was cancelled",
+            update_preparing: "Saving app data",
+            update_verify_failed: "Update integrity check failed",
+            url_label: "URL",
+            zoom_in: "Zoom in",
+            zoom_out: "Zoom out",
+            file_read_failed: "Failed to read file",
+            image_load_failed: "Failed to load image",
+        }
+    }
+}
+
+pub fn status_summary(lang: Language, count: u64) -> str {
+    match lang {
+        .Zh => "共 $count 条"
+        .En => "Total $count"
+    }
+}
+
+pub fn update_available_title(lang: Language, version: str) -> str {
+    match lang {
+        .Zh => "检测到新版本： $version"
+        .En => "New version available: $version"
+    }
+}
+
+pub fn shared_menu_labels(lang: Language, always_on_top: bool, docked: bool) -> SharedMenuLabels {
+    let tr = strings(lang)
+    SharedMenuLabels {
+        topmost: if always_on_top { tr.always_off } else { tr.always_on },
+        switch_language: tr.switch_language,
+        toggle_dock: if docked { tr.switch_main_window } else { tr.switch_floating_ball },
+        quit: tr.quit,
+    }
+}
+
+@derive(Eq, Show)
+pub struct SharedMenuLabels {
+    pub topmost: str
+    pub switch_language: str
+    pub toggle_dock: str
+    pub quit: str
+}

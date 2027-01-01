@@ -1,0 +1,218 @@
+namespace q_note
+
+// ============================================================================
+// UI Typography, Measured Text Wrapping, and Shared Style Primitives
+// Strictly preserves FEATURES.md §15 colors, radii, spacing, and card wrapping.
+// ============================================================================
+
+pub fn ui_fixed(pt: f32) -> ui.Sizing {
+    ui.Sizing.Fixed { pt }
+}
+
+pub fn ui_font(size: f32, bold: bool) -> ui.Font {
+    ui.Font.sized(size, if bold { ui.FACE_USER + 1u8 } else { ui.FACE_USER })
+}
+
+pub fn ui_font_lh(size: f32, line_height: f32, bold: bool) -> ui.Font {
+    let f = ui_font(size, bold)
+    ui.Font {
+        size_pt: f.size_pt,
+        face: f.face,
+        line_height,
+        trim_line_height: false,
+        ..f
+    }
+}
+
+pub fn register_cjk_fonts(mut win: ui.Window) needs { ui.WindowHost } {
+    let families = [
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "PingFang SC",
+        "WenQuanYi Micro Hei",
+        "Droid Sans Fallback",
+    ]
+    for name in families {
+        if win.font(ui.FACE_USER, name, ui.FACE_REGULAR) {
+            let _ = win.font(ui.FACE_USER + 1u8, name, ui.FACE_BOLD)
+            return
+        }
+    }
+}
+
+// Wraps `text` into visual lines using real host text measurement (`v.measure_text`),
+// preserving explicit `\n` breaks and breaking long tokens cleanly (FEATURES.md §5.2, CARD-001..003).
+pub fn wrap_text_measured<Msg>(
+    mut v: ui.View<Msg>,
+    text: str,
+    font: ui.Font,
+    max_width: f32,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text.is_empty() {
+        return out
+    }
+    let avail = std.num.max(24.0f32, max_width)
+    let paragraphs = text.split("\n")
+    for para in paragraphs {
+        if para.is_empty() {
+            out.push("")
+            continue
+        }
+        if v.measure_text(para, font) <= avail {
+            out.push(para.clone())
+            continue
+        }
+        // Greedy line breaking by Unicode scalar boundaries using measured widths.
+        let n = para.len()
+        let start = 0u64
+        while start < n {
+            // Fast binary search for the longest prefix starting at `start` that fits `avail`.
+            let lo = start
+            let hi = n
+            let best_end = start
+            while lo < hi {
+                let mid_raw = lo + (hi - lo + 1u64) / 2u64
+                let end = advance_to_char_boundary(para, mid_raw)
+                if end <= start {
+                    break
+                }
+                let seg: view str = para[start..end]
+                if v.measure_text(seg, font) <= avail {
+                    best_end = end
+                    lo = end
+                } else {
+                    hi = prev_char_boundary(para, end)
+                }
+            }
+            if best_end <= start {
+                // Always consume at least one full scalar to guarantee progress.
+                let d = std.text.decode_char(para, start)
+                best_end = start + (if d.len == 0u64 { 1u64 } else { d.len })
+            }
+            // Prefer breaking on an ASCII space within the fitted line if not at end of paragraph.
+            let line_end = best_end
+            if best_end < n {
+                let scan = best_end
+                while scan > start {
+                    let prev = prev_char_boundary(para, scan)
+                    if para.byte(prev) == 32u8 {
+                        if prev > start {
+                            line_end = prev
+                        }
+                        break
+                    }
+                    scan = prev
+                }
+            }
+            out.push(para[start..line_end].clone())
+            start = line_end
+            // Skip a single breaking space at start of next wrapped line.
+            if start < n && para.byte(start) == 32u8 && line_end != best_end {
+                start += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn advance_to_char_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = std.num.min(pos, n)
+    while p < n && !s.is_char_boundary(p) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn prev_char_boundary(s: str, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let p = pos - 1u64
+    while p > 0u64 && !s.is_char_boundary(p) {
+        p -= 1u64
+    }
+    p
+}
+
+// Truncates a single line to fit `max_width` with trailing `...` (CARD-002).
+pub fn truncate_line_ellipsis<Msg>(
+    mut v: ui.View<Msg>,
+    line: str,
+    font: ui.Font,
+    max_width: f32,
+) -> str {
+    let ell = "..."
+    let ell_w = v.measure_text(ell, font)
+    let avail = std.num.max(8.0f32, max_width - ell_w)
+    if line.is_empty() { return ell }
+    let n = line.len()
+    let lo = 0u64
+    let hi = n
+    let best = 0u64
+    while lo < hi {
+        let mid_raw = lo + (hi - lo + 1u64) / 2u64
+        let end = advance_to_char_boundary(line, mid_raw)
+        let seg: view str = line[0u64..end]
+        if v.measure_text(seg, font) <= avail {
+            best = end
+            lo = end
+        } else {
+            hi = prev_char_boundary(line, end)
+        }
+    }
+    let prefix: view str = line[0u64..best]
+    "${prefix}..."
+}
+
+// Shared window control pill (Pin / Minimize / Close, 18x18 buttons, 10px icons, FEATURES.md §3.3).
+pub fn draw_window_controls<Msg>(
+    mut v: ui.View<Msg>,
+    always_on_top: bool,
+    move on_pin: Msg,
+    move on_min: Msg,
+    move on_close: Msg,
+) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.26)),
+        border: .Some(rgba_color(0xFFFFFFu32, 0.42)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(2.0),
+    })
+    let pin_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.0)),
+        hover_bg: .Some(if always_on_top { rgba_color(0xFFFFFFu32, 0.25) } else { rgb_color(COLOR_ACCENT) }),
+        pressed_bg: .Some(rgb_color(COLOR_ACCENT)),
+        radius: 9.0,
+    })
+    let min_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.0)),
+        hover_bg: .Some(rgb_color(COLOR_MINIMIZE_HOVER)),
+        pressed_bg: .Some(rgb_color(COLOR_MINIMIZE_HOVER)),
+        radius: 9.0,
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.0)),
+        hover_bg: .Some(rgb_color(COLOR_DANGER)),
+        pressed_bg: .Some(rgb_color(COLOR_DANGER)),
+        radius: 9.0,
+    })
+
+    v.row("title-controls", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: pill_st }) { mut v =>
+        let pin_ink = if always_on_top { rgb_color(COLOR_ACCENT) } else { rgba_color(0x3C3C43u32, 0.72) }
+        v.row("btn-pin", ui.Box { w: ui_fixed(18.0), h: ui_fixed(18.0), align: .Center, justify: .Center, style: pin_st }) { mut v =>
+            v.on_click(move on_pin)
+            icon_view(mut v, "ic", if always_on_top { .PinOff } else { .Pin }, 10.0, pin_ink)
+        }
+        v.row("btn-min", ui.Box { w: ui_fixed(18.0), h: ui_fixed(18.0), align: .Center, justify: .Center, style: min_st }) { mut v =>
+            v.on_click(move on_min)
+            icon_view(mut v, "ic", .Minimize, 10.0, rgba_color(0x3C3C43u32, 0.72))
+        }
+        v.row("btn-close", ui.Box { w: ui_fixed(18.0), h: ui_fixed(18.0), align: .Center, justify: .Center, style: close_st }) { mut v =>
+            v.on_click(move on_close)
+            icon_view(mut v, "ic", .Close, 10.0, rgba_color(0x3C3C43u32, 0.72))
+        }
+    }
+}

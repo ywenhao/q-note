@@ -1,0 +1,366 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood Update Transport & Manager (FEATURES.md §10, UPDATE-001..022)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum UpdateError {
+    CheckFailed { message: str }
+    InvalidMetadata { message: str }
+    DownloadFailed { message: str }
+    Cancelled
+    VerifyFailed { message: str }
+    PrepareFailed { message: str }
+    InstallFailed { message: str }
+    UnsupportedBundle
+}
+
+pub service UpdateTransport {
+    fn fetch_releases() -> Vec<ReleaseInfo> fails { UpdateError }
+    fn download_package(
+        asset: UpdateAsset,
+        cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+        on_progress: |DownloadProgressEvent| -> (),
+    ) -> Vec<u8> fails { UpdateError }
+    fn install_package(asset: UpdateAsset, bytes: [u8], bundle: BundleType) fails { UpdateError }
+    fn relaunch_app() fails { UpdateError }
+}
+
+pub service MemoryUpdateCtrl {
+    fn set_releases(releases: Vec<ReleaseInfo>)
+    fn set_fail_check(fail_on: bool)
+    fn set_download_chunks(total: Option<u64>, chunks: Vec<Vec<u8>>)
+    fn set_fail_download(fail_on: bool)
+    fn set_fail_install(fail_on: bool)
+    fn check_calls() -> u64
+    fn download_calls() -> u64
+    fn install_calls() -> u64
+    fn relaunch_calls() -> u64
+    fn reset_counts()
+}
+
+priv struct MemUpdateState {
+    releases: Vec<ReleaseInfo> = []
+    fail_check: bool = false
+    dl_total: Option<u64> = .None
+    dl_chunks: Vec<Vec<u8>> = []
+    fail_dl: bool = false
+    fail_install: bool = false
+    n_check: u64 = 0u64
+    n_dl: u64 = 0u64
+    n_install: u64 = 0u64
+    n_relaunch: u64 = 0u64
+}
+
+pub fn github_releases_api_url() -> str {
+    "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=20"
+}
+
+// Parses GitHub `/releases` JSON array and extracts `blood-v*` releases + matching asset info.
+pub fn parse_github_releases_array(raw: str, platform_key: str) -> Vec<ReleaseInfo> {
+    let out = Vec.new<ReleaseInfo>()
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    if (c.kind() ?? .Null) != .Array { return out }
+    let iter = c
+    while (iter.next_elem() ?? .None) is .Some(item) {
+        if (item.kind() ?? .Null) != .Object { continue }
+        let draft = match (item.get_field("draft") ?? .None) {
+            .Some(dc) => dc.as_bool() ?? false
+            .None => false
+        }
+        if draft { continue }
+        let tag = match (item.get_field("tag_name") ?? .None) {
+            .Some(tc) => tc.as_str() ?? ""
+            .None => ""
+        }
+        if !is_blood_channel_tag(tag) { continue }
+        let version = tag[RELEASE_TAG_PREFIX.len()..tag.len()].clone()
+        let notes: Option<str> = match (item.get_field("body") ?? .None) {
+            .Some(bc) => if (bc.kind() ?? .Null) == .Str {
+                let s: Option<str> = try bc.as_str()
+                s
+            } else {
+                Option<str>.None
+            }
+            .None => Option<str>.None
+        }
+        let html_url = match (item.get_field("html_url") ?? .None) {
+            .Some(uc) => uc.as_str() ?? release_tag_url(version)
+            .None => release_tag_url(version)
+        }
+        let asset: Option<UpdateAsset> = .None
+        if (item.get_field("assets") ?? .None) is .Some(ac) {
+            if (ac.kind() ?? .Null) == .Array {
+                let aiter = ac
+                while (aiter.next_elem() ?? .None) is .Some(aobj) {
+                    if (aobj.kind() ?? .Null) != .Object { continue }
+                    let aname = match (aobj.get_field("name") ?? .None) {
+                        .Some(nc) => nc.as_str() ?? ""
+                        .None => ""
+                    }
+                    if aname.contains(platform_key) {
+                        let durl = match (aobj.get_field("browser_download_url") ?? .None) {
+                            .Some(uc) => uc.as_str() ?? ""
+                            .None => ""
+                        }
+                        let sz = match (aobj.get_field("size") ?? .None) {
+                            .Some(sc) => sc.as_u64() ?? 0u64
+                            .None => 0u64
+                        }
+                        let digest_raw = match (aobj.get_field("digest") ?? .None) {
+                            .Some(dc) => dc.as_str() ?? ""
+                            .None => ""
+                        }
+                        let sha = if digest_raw.starts_with("sha256:") {
+                            digest_raw[7u64..digest_raw.len()].clone()
+                        } else {
+                            digest_raw
+                        }
+                        let fmt = if aname.ends_with(".tar.xz") { "tar.xz" }
+                            else if aname.ends_with(".tar.gz") { "tar.gz" }
+                            else if aname.ends_with(".zip") { "zip" }
+                            else if aname.ends_with(".AppImage") { "appimage" }
+                            else if aname.ends_with(".deb") { "deb" }
+                            else if aname.ends_with(".rpm") { "rpm" }
+                            else { "binary" }
+                        asset = .Some(UpdateAsset {
+                            url: move durl,
+                            sha256: move sha,
+                            size: sz,
+                            format: move fmt,
+                        })
+                        break
+                    }
+                }
+            }
+        }
+        out.push(ReleaseInfo {
+            tag: move tag,
+            version: move version,
+            notes: move notes,
+            release_url: move html_url,
+            asset: move asset,
+        })
+    }
+    out
+}
+
+priv fn build_get_request(url: str, accept: str, timeout_ms: u64, max_bytes: u64) -> http.ClientRequest {
+    let r1 = http.ClientRequest.get(url).with_header("User-Agent", "Q-Note/$APP_VERSION")
+        ?? http.ClientRequest.get(url)
+    let r2 = if accept.is_empty() {
+        r1
+    } else {
+        r1.with_header("Accept", accept) ?? http.ClientRequest.get(url)
+    }
+    r2.with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+        .with_max_response_bytes(max_bytes)
+}
+
+priv fn is_cancelled(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    flag.with { a => a.load(.Acquire) != 0u64 }
+}
+
+pub layer UpdateTransport.Live: UpdateTransport
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, WinOsSys } {
+    fn fetch_releases() -> Vec<ReleaseInfo> fails { UpdateError } {
+        let req = build_get_request(
+            github_releases_api_url(),
+            "application/vnd.github+json",
+            15_000u64,
+            4_194_304u64,
+        )
+        let resp = http.Client.execute(req) catch {
+            e => fail UpdateError.CheckFailed { message: "$e" }
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail UpdateError.CheckFailed { message: "HTTP ${resp.status}" }
+        }
+        let body = std.text.from_utf8(resp.body) catch {
+            std.Malformed { .. } => fail UpdateError.CheckFailed { message: "Invalid UTF-8 in release list" }
+        }
+        parse_github_releases_array(body, current_platform_key())
+    }
+
+    fn download_package(
+        asset: UpdateAsset,
+        cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+        on_progress: |DownloadProgressEvent| -> (),
+    ) -> Vec<u8> fails { UpdateError } {
+        if is_cancelled(cancel_flag) {
+            fail UpdateError.Cancelled
+        }
+        on_progress(.Started { content_length: if asset.size > 0u64 { .Some(asset.size) } else { .None } })
+        let req = build_get_request(asset.url, "", 120_000u64, 268_435_456u64)
+        let resp = http.Client.execute(req) catch {
+            e => fail UpdateError.DownloadFailed { message: "$e" }
+        }
+        if is_cancelled(cancel_flag) {
+            fail UpdateError.Cancelled
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail UpdateError.DownloadFailed { message: "HTTP ${resp.status}" }
+        }
+        let total_len = resp.body.len()
+        let chunk_sz = 65536u64
+        let off = 0u64
+        while off < total_len {
+            if is_cancelled(cancel_flag) {
+                fail UpdateError.Cancelled
+            }
+            let take = std.num.min(chunk_sz, total_len - off)
+            on_progress(.Chunk { delta: take.to_i64() })
+            off += take
+        }
+        on_progress(.Finished)
+        move resp.body
+    }
+
+    fn install_package(asset: UpdateAsset, bytes: [u8], bundle: BundleType) fails { UpdateError } {
+        if bundle == .Unknown {
+            fail UpdateError.UnsupportedBundle
+        }
+        if !verify_downloaded_bytes(bytes, asset.size, asset.sha256) {
+            fail UpdateError.VerifyFailed { message: "SHA-256 or size mismatch" }
+        }
+        let exe = current_executable_path()
+        let dir = std.path.parent(exe) ?? fail UpdateError.InstallFailed { message: "Cannot resolve app directory" }
+        let staged = std.path.join(dir, ".q-note-update.${asset.format}")
+        std.sys.Fs.write(staged, bytes.to_vec()) catch {
+            std.sys.IoError { kind, path } => fail UpdateError.InstallFailed { message: "$path: ${kind.message()}" }
+        }
+        if asset.format == "binary" || asset.format == "appimage" {
+            let backup = "${exe}.old"
+            let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(backup)
+            let _ = rm_res.is_ok()
+            std.sys.Fs.rename(exe, backup) catch {
+                std.sys.IoError { kind, path } => fail UpdateError.InstallFailed { message: "$path: ${kind.message()}" }
+            }
+            std.sys.Fs.rename(staged, exe) catch {
+                std.sys.IoError { kind, path } => {
+                    let restore_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(backup, exe)
+                    let _ = restore_res.is_ok()
+                    fail UpdateError.InstallFailed { message: "$path: ${kind.message()}" }
+                }
+            }
+        }
+    }
+
+    fn relaunch_app() fails { UpdateError } {
+        let exe = current_executable_path()
+        let cmd = std.sys.command(exe)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        }) catch {
+            std.sys.IoError { kind, path } => fail UpdateError.InstallFailed { message: "$path: ${kind.message()}" }
+        }
+        match std.sys.IoChild.detach(move child) {
+            .Ok { .. } => {}
+            .Err { error: std.sys.IoDetachError { child, error } } => {
+                std.sys.IoChild.abort(move child)
+                fail UpdateError.InstallFailed { message: error.kind.message() }
+            }
+        }
+    }
+}
+
+pub layer UpdateTransport.Memory: UpdateTransport, MemoryUpdateCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemUpdateState>> =
+        std.sync.Shared.new_mutex(MemUpdateState {})
+
+    fn fetch_releases() -> Vec<ReleaseInfo> fails { UpdateError } {
+        let (bad, list) = state.with_mutex { mut st =>
+            st.n_check += 1u64
+            let copy = Vec.with_capacity<ReleaseInfo>(st.releases.len())
+            for r in st.releases { copy.push(r.clone_info()) }
+            (st.fail_check, copy)
+        }
+        if bad { fail UpdateError.CheckFailed { message: "Injected update check failure" } }
+        list
+    }
+
+    fn download_package(
+        _asset: UpdateAsset,
+        cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+        on_progress: |DownloadProgressEvent| -> (),
+    ) -> Vec<u8> fails { UpdateError } {
+        let (bad, total, chunks) = state.with_mutex { mut st =>
+            st.n_dl += 1u64
+            let cs = Vec.with_capacity<Vec<u8>>(st.dl_chunks.len())
+            for ch in st.dl_chunks { cs.push(ch.clone()) }
+            (st.fail_dl, st.dl_total, cs)
+        }
+        if is_cancelled(cancel_flag) {
+            fail UpdateError.Cancelled
+        }
+        if bad { fail UpdateError.DownloadFailed { message: "Injected download failure" } }
+        on_progress(.Started { content_length: total })
+        let out = Vec.new<u8>()
+        for chunk in chunks {
+            if is_cancelled(cancel_flag) {
+                fail UpdateError.Cancelled
+            }
+            for b in chunk { out.push(b) }
+            on_progress(.Chunk { delta: chunk.len().to_i64() })
+        }
+        if is_cancelled(cancel_flag) {
+            fail UpdateError.Cancelled
+        }
+        on_progress(.Finished)
+        out
+    }
+
+    fn install_package(asset: UpdateAsset, bytes: [u8], bundle: BundleType) fails { UpdateError } {
+        let bad = state.with_mutex { mut st =>
+            st.n_install += 1u64
+            st.fail_install
+        }
+        if bundle == .Unknown {
+            fail UpdateError.UnsupportedBundle
+        }
+        if !verify_downloaded_bytes(bytes, asset.size, asset.sha256) {
+            fail UpdateError.VerifyFailed { message: "SHA-256 or size mismatch" }
+        }
+        if bad { fail UpdateError.InstallFailed { message: "Injected install failure" } }
+    }
+
+    fn relaunch_app() fails { UpdateError } {
+        state.with_mutex { mut st => st.n_relaunch += 1u64 }
+    }
+
+    fn set_releases(next: Vec<ReleaseInfo>) {
+        let copy = Vec.with_capacity<ReleaseInfo>(next.len())
+        for r in next { copy.push(r.clone_info()) }
+        state.with_mutex { mut st => st.releases = move copy }
+    }
+    fn set_fail_check(v: bool) { state.with_mutex { mut st => st.fail_check = v } }
+    fn set_download_chunks(total: Option<u64>, chunks: Vec<Vec<u8>>) {
+        let copy = Vec.with_capacity<Vec<u8>>(chunks.len())
+        for ch in chunks { copy.push(ch.clone()) }
+        state.with_mutex { mut st =>
+            st.dl_total = total
+            st.dl_chunks = move copy
+        }
+    }
+    fn set_fail_download(v: bool) { state.with_mutex { mut st => st.fail_dl = v } }
+    fn set_fail_install(v: bool) { state.with_mutex { mut st => st.fail_install = v } }
+    fn check_calls() -> u64 { state.with_mutex { mut st => st.n_check } }
+    fn download_calls() -> u64 { state.with_mutex { mut st => st.n_dl } }
+    fn install_calls() -> u64 { state.with_mutex { mut st => st.n_install } }
+    fn relaunch_calls() -> u64 { state.with_mutex { mut st => st.n_relaunch } }
+    fn reset_counts() {
+        state.with_mutex { mut st =>
+            st.n_check = 0u64
+            st.n_dl = 0u64
+            st.n_install = 0u64
+            st.n_relaunch = 0u64
+        }
+    }
+}

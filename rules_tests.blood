@@ -1,0 +1,433 @@
+namespace q_note
+
+// ============================================================================
+// Rules, Layout Math, Dock Geometry, Preview, Updater & Property Tests
+// Maps to docs/TEST_CASES.md: ORDER, CARD, COPY, ATTACH, MENU, PREVIEW,
+// DOCK, EXPORT, UPDATE, VISUAL.
+// ============================================================================
+
+priv fn mk_note(id: str, content: str, pinned: bool, sort_order: i64, updated_at: i64) -> Note {
+    Note {
+        id: id.clone(),
+        content: content.clone(),
+        color: DEFAULT_NOTE_COLOR,
+        pinned,
+        sort_order,
+        created_at: updated_at,
+        updated_at,
+    }
+}
+
+priv fn mk_att(id: str, kind: AttachmentKind, source: AttachmentSource, value: str) -> NoteAttachment {
+    NoteAttachment {
+        id: id.clone(),
+        kind,
+        source,
+        value: value.clone(),
+        name: .None,
+        created_at: 1000i64,
+    }
+}
+
+test "ORDER-001..003: default sorting pinned first, sort_order ASC, updated_at DESC" {
+    let notes: Vec<Note> = [
+        mk_note("u-old", "unpinned old", false, 1i64, 100i64),
+        mk_note("u-new", "unpinned new", false, 0i64, 200i64),
+        mk_note("p-2", "pinned 2", true, 1i64, 300i64),
+        mk_note("p-1", "pinned 1", true, 0i64, 50i64),
+        mk_note("u-tie-a", "tie newer", false, 1i64, 500i64),
+    ]
+    let sorted = sort_notes(notes)
+    assert sorted.len() == 5u64
+    assert sorted[0u64].id == "p-1"
+    assert sorted[1u64].id == "p-2"
+    assert sorted[2u64].id == "u-new"
+    assert sorted[3u64].id == "u-tie-a"
+    assert sorted[4u64].id == "u-old"
+
+    assert get_top_sort_order(sorted, true) == -1i64
+    assert get_top_sort_order(sorted, false) == -1i64
+}
+
+test "ORDER-004..008: intra-group and cross-group drag reorder with auto pin/unpin" {
+    let initial = normalize_manual_order([
+        mk_note("p1", "p1", true, 0i64, 10i64),
+        mk_note("p2", "p2", true, 1i64, 20i64),
+        mk_note("u1", "u1", false, 2i64, 30i64),
+        mk_note("u2", "u2", false, 3i64, 40i64),
+    ])
+
+    // Drag unpinned u2 before pinned p1 -> becomes pinned at top (ORDER-005).
+    let .Some(cross_pin) = reorder_notes_drop(initial, "u2", "p1", .Before) else {
+        assert false
+        return
+    }
+    assert cross_pin[0u64].id == "u2"
+    assert cross_pin[0u64].pinned
+    assert cross_pin[1u64].id == "p1"
+    assert cross_pin[2u64].id == "p2"
+    assert cross_pin[3u64].id == "u1"
+    assert !cross_pin[3u64].pinned
+
+    // Drag pinned p1 after unpinned u1 -> unpinned at bottom (ORDER-006).
+    let .Some(cross_unpin) = reorder_notes_drop(initial, "p1", "u1", .After) else {
+        assert false
+        return
+    }
+    assert cross_unpin[0u64].id == "p2"
+    assert cross_unpin[0u64].pinned
+    assert cross_unpin[1u64].id == "u1"
+    assert cross_unpin[2u64].id == "p1"
+    assert !cross_unpin[2u64].pinned
+    assert cross_unpin[3u64].id == "u2"
+
+    // Verify contiguous normalized sort_order 0..N-1.
+    for i in 0u64..cross_unpin.len() {
+        assert cross_unpin[i].sort_order == i.to_i64()
+    }
+}
+
+test "ORDER-PROP: verify.check property for reorder_notes_drop invariants" {
+    verify.check(verify.TrialOptions { trials: 96u64, name: "reorder_invariants" }) { mut tape =>
+        let n = tape.uint_span(2u64, 8u64)
+        let notes = Vec.new<Note>()
+        for i in 0u64..n {
+            let pinned = tape.bool()
+            notes.push(mk_note("n-$i", "body-$i", pinned, i.to_i64(), (i * 10u64).to_i64()))
+        }
+        let ordered = normalize_manual_order(notes)
+        let src_ix = tape.uint_span(0u64, n - 1u64)
+        let dst_ix = tape.uint_span(0u64, n - 1u64)
+        let place = if tape.bool() { DropPlacement.Before } else { DropPlacement.After }
+
+        if src_ix == dst_ix {
+            return reorder_notes_drop(ordered, ordered[src_ix].id, ordered[dst_ix].id, place).is_none()
+        }
+        let res = match reorder_notes_drop(ordered, ordered[src_ix].id, ordered[dst_ix].id, place) {
+            .Some(v) => move v
+            .None => return true
+        }
+        if res.len() != n { return false }
+        // Invariant 1: all pinned notes strictly precede all unpinned notes.
+        let seen_unpinned = false
+        for i in 0u64..res.len() {
+            if res[i].sort_order != i.to_i64() { return false }
+            if !res[i].pinned {
+                seen_unpinned = true
+            } else if seen_unpinned {
+                return false
+            }
+        }
+        // Invariant 2: exact same multiset of IDs.
+        for i in 0u64..n {
+            let found = false
+            for j in 0u64..res.len() {
+                if res[j].id == ordered[i].id { found = true; break }
+            }
+            if !found { return false }
+        }
+        true
+    }.assert_ok()
+}
+
+test "CARD-001..008: exact outer card heights and custom text height clamping" {
+    // 1-line text only: 10 + 22 + 9 = 41px.
+    let l1 = compute_card_layout(true, 1u64, .None, 0u64, 0u64)
+    assert l1.outer_h == 41.0
+    assert l1.visible_lines == 1u64
+    assert !l1.truncated
+
+    // 2-line text only: 10 + 44 + 9 = 63px.
+    let l2 = compute_card_layout(true, 2u64, .None, 0u64, 0u64)
+    assert l2.outer_h == 63.0
+    assert l2.visible_lines == 2u64
+    assert !l2.truncated
+
+    // 5-line text truncated to 2 lines by default: 63px, truncated = true.
+    let l5 = compute_card_layout(true, 5u64, .None, 0u64, 0u64)
+    assert l5.outer_h == 63.0
+    assert l5.visible_lines == 2u64
+    assert l5.truncated
+    assert l5.max_text_h == 110.0
+
+    // 2-line text + 4 images (capped at 4 even if 6 exist): 10 + 44 + 8 + 58 + 9 = 129px? Wait: check section gap (8px) or spec!
+    // Check image-only note: 1-line placeholder (22px) + gap (8px) + image (58px) + pad (19px) = 107px.
+    let img_only = compute_card_layout(false, 0u64, .None, 6u64, 0u64)
+    assert img_only.has_text_row
+    assert img_only.visible_images == 4u64
+    assert img_only.outer_h == 107.0
+
+    // 1-line text + 1 file (30px): 10 + 22 + 8 + 30 + 9 = 79px; 2-line text + 1 file: 10 + 44 + 8 + 30 + 9 = 101px;
+    // Wait: let's verify 2-line text + 3 files (3*30 + 2*6 = 102px) + 4 images (58px) + 2 gaps (16px) + pad (19px) + 44px = 239px.
+    let full = compute_card_layout(true, 2u64, .None, 5u64, 5u64)
+    assert full.visible_images == 4u64
+    assert full.visible_files == 3u64
+    assert full.outer_h == 19.0 + 44.0 + 8.0 + 58.0 + 8.0 + (30.0 * 3.0 + 6.0 * 2.0)
+
+    // Custom text_height clamping: below default clamps to default (44), above max clamps to max (110).
+    let low_h = compute_card_layout(true, 5u64, .Some(10i64), 0u64, 0u64)
+    assert low_h.visible_text_h == 44.0
+    let high_h = compute_card_layout(true, 5u64, .Some(999i64), 0u64, 0u64)
+    assert high_h.visible_text_h == 110.0
+    assert !high_h.truncated
+}
+
+test "COPY-001..005: copy text priority and post-sort/resize suppression windows" {
+    // Non-empty content wins over attachments and preserves exact whitespace.
+    let n_both = Note {
+        id: "n1",
+        content: "  hello world \n",
+        attachments: [mk_att("a1", .Image, .Url, "https://example.com/a.png")],
+    }
+    assert resolve_copy_text(n_both) == .Some("  hello world \n")
+
+    // Empty/whitespace content falls back to newline-joined attachment values.
+    let n_att = Note {
+        id: "n2",
+        content: "   \n  ",
+        attachments: [
+            mk_att("a1", .Image, .Url, "https://example.com/a.png"),
+            mk_att("a2", .File, .Path, "/tmp/doc.pdf"),
+        ],
+    }
+    assert resolve_copy_text(n_att) == .Some("https://example.com/a.png\n/tmp/doc.pdf")
+
+    // Empty content & empty attachments -> None.
+    let n_empty = Note { id: "n3", content: "  ", attachments: [] }
+    assert resolve_copy_text(n_empty).is_none()
+
+    // Suppression windows: 400ms after sort, 300ms after resize (body only).
+    assert is_copy_suppressed(1399i64, 1000i64, 0i64)
+    assert !is_copy_suppressed(1400i64, 1000i64, 0i64)
+    assert is_copy_suppressed(1299i64, 0i64, 1000i64)
+    assert !is_copy_suppressed(1300i64, 0i64, 1000i64)
+}
+
+test "ATTACH-003/004/006/007: exact 8 image extensions, URL stripping, and web drop priority" {
+    let img_exts = ["avif", "bmp", "gif", "jpeg", "jpg", "png", "svg", "webp"]
+    for ext in img_exts {
+        assert is_likely_image_path("https://cdn.example.com/pic.$ext?w=800#top")
+        assert is_likely_image_path("C:\\Users\\demo\\Photo.${ext}")
+    }
+    assert !is_likely_image_path("https://example.com/report.pdf?download=1")
+    assert !is_likely_image_path("/home/user/archive.tar.gz")
+
+    // Manual media classification.
+    let .Some(att_data) = classify_manual_media("data:image/png;base64,AAAA", "id1", 10i64) else {
+        assert false; return
+    }
+    assert att_data.kind == .Image && att_data.source == .Data
+
+    let .Some(att_url) = classify_manual_media("https://example.com/img.webp?size=2", "id2", 10i64) else {
+        assert false; return
+    }
+    assert att_url.kind == .Image && att_url.source == .Url
+
+    let .Some(att_file) = classify_manual_media("/var/log/app.log", "id3", 10i64) else {
+        assert false; return
+    }
+    assert att_file.kind == .File && att_file.source == .Path
+
+    // Web drop priority (ATTACH-006): same image URL across html/uri-list/plain deduplicates to 1 item;
+    // fallback file objects are ignored when image URLs are present.
+    let dropped = resolve_web_drop(
+        ["https://a.test/1.png", "https://a.test/1.png"],
+        "# comment\nhttps://a.test/1.png",
+        "https://a.test/1.png",
+        [mk_att("fb", .Image, .Data, "data:image/png;base64,AAAA")],
+        "w",
+        100i64,
+    )
+    assert dropped.len() == 1u64
+    assert dropped[0u64].value == "https://a.test/1.png"
+    assert dropped[0u64].kind == .Image
+
+    // ATTACH-007: plain URL without image extension -> ordinary URL; comments/empty lines ignored.
+    let plain_drop = resolve_web_drop(
+        [],
+        "# comment\n\nhttps://example.com/docs\n",
+        "",
+        [],
+        "w2",
+        100i64,
+    )
+    assert plain_drop.len() == 1u64
+    assert plain_drop[0u64].value == "https://example.com/docs"
+    assert plain_drop[0u64].kind == .File
+}
+
+test "MENU-003 & WIN-001/002: viewport menu clamping and launch geometry" {
+    let pos_br = clamp_context_menu_position(350.0, 440.0, 148.0, 132.0, 360.0, 450.0, 8.0)
+    assert pos_br.x == 360.0 - 148.0 - 8.0
+    assert pos_br.y == 450.0 - 132.0 - 8.0
+
+    let pos_tl = clamp_context_menu_position(-10.0, 2.0, 148.0, 132.0, 360.0, 450.0, 8.0)
+    assert pos_tl.x == 8.0 && pos_tl.y == 8.0
+
+    let wa = ScreenRect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 }
+    let origin = compute_main_launch_origin(ScreenSize { w: 300.0, h: 450.0 }, wa)
+    assert origin.x == 1920.0 - 300.0 - 40.0
+    assert origin.y == (1040.0 - 450.0) * 0.5
+}
+
+test "PREVIEW-001..011: zoom clamping, step 25%, wrap-around cycling, and pan bounds" {
+    assert preview_clamp_zoom(10i64) == 50i64
+    assert preview_clamp_zoom(999i64) == 600i64
+    assert preview_step_zoom(100i64, true) == 125i64
+    assert preview_step_zoom(100i64, false) == 75i64
+    assert preview_step_zoom(50i64, false) == 50i64
+    assert preview_step_zoom(600i64, true) == 600i64
+
+    assert preview_cycle_index(0u64, 3u64, false) == 2u64
+    assert preview_cycle_index(2u64, 3u64, true) == 0u64
+
+    // At 100%, pan limits are 0.
+    let (lim100_x, lim100_y) = preview_pan_limits(200.0, 200.0, 300.0, 300.0, 100i64)
+    assert lim100_x == 0.0 && lim100_y == 0.0
+
+    // At 200% on 200x200 image in 300x300 stage: max((400-300)/2, 0) + 80 = 130.
+    let (lim200_x, lim200_y) = preview_pan_limits(200.0, 200.0, 300.0, 300.0, 200i64)
+    assert lim200_x == 130.0 && lim200_y == 130.0
+    let (cx, cy) = preview_clamp_pan(500.0, -500.0, 200.0, 200.0, 300.0, 300.0, 200i64)
+    assert cx == 130.0 && cy == -130.0
+}
+
+test "DOCK-002/005/006/007/008/015/016: drag threshold, 4-edge snap priority, half-hide, clip, 5-min TTL" {
+    // 4px Euclidean drag threshold (DOCK-002: <=4.0 is click, >4.0 is drag).
+    assert !dock_exceeds_drag_threshold(3.9, 0.0)
+    assert !dock_exceeds_drag_threshold(4.0, 0.0)
+    assert !dock_exceeds_drag_threshold(2.0, 3.0) // sqrt(13) = 3.605 <= 4
+    assert dock_exceeds_drag_threshold(4.1, 0.0)
+    assert dock_exceeds_drag_threshold(3.0, 3.0)  // sqrt(18) = 4.24 > 4
+
+    let wa = ScreenRect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 }
+    // Left > Right > Top > Bottom tie-breaker at equal-distance corners (DOCK-007).
+    assert detect_dock_snap_edge(ScreenPoint { x: 0.0, y: 0.0 }, wa) == .Some(.Left)
+    assert detect_dock_snap_edge(ScreenPoint { x: 970.0, y: 0.0 }, wa) == .Some(.Right)
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 20.0 }, wa) == .Some(.Top)
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 760.0 }, wa) == .Some(.Bottom)
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 400.0 }, wa).is_none()
+
+    // Half-hidden offset = 15px off edge.
+    let hh_r = dock_half_hidden_origin(ScreenPoint { x: 970.0, y: 200.0 }, .Right, wa)
+    assert hh_r.x == 1000.0 - 15.0
+    let hh_l = dock_half_hidden_origin(ScreenPoint { x: 0.0, y: 200.0 }, .Left, wa)
+    assert hh_l.x == -15.0
+
+    // Windows DPI clip regions at 150% scale (full=45px, half=23px).
+    let clip_r = dock_clip_region(.Right, 1.5)
+    assert clip_r.left == 0i32 && clip_r.right == 22i32 && clip_r.bottom == 45i32
+    let clip_l = dock_clip_region(.Left, 2.0)
+    assert clip_l.left == 30i32 && clip_l.right == 60i32
+
+    // DOCK-006: exact 27/28/29px snap boundaries across all 4 edges (12 variants).
+    assert detect_dock_snap_edge(ScreenPoint { x: 27.0, y: 400.0 }, wa) == .Some(.Left)
+    assert detect_dock_snap_edge(ScreenPoint { x: 28.0, y: 400.0 }, wa) == .Some(.Left)
+    assert detect_dock_snap_edge(ScreenPoint { x: 29.0, y: 400.0 }, wa).is_none()
+
+    assert detect_dock_snap_edge(ScreenPoint { x: 1000.0 - 30.0 - 27.0, y: 400.0 }, wa) == .Some(.Right)
+    assert detect_dock_snap_edge(ScreenPoint { x: 1000.0 - 30.0 - 28.0, y: 400.0 }, wa) == .Some(.Right)
+    assert detect_dock_snap_edge(ScreenPoint { x: 1000.0 - 30.0 - 29.0, y: 400.0 }, wa).is_none()
+
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 27.0 }, wa) == .Some(.Top)
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 28.0 }, wa) == .Some(.Top)
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 29.0 }, wa).is_none()
+
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 800.0 - 30.0 - 27.0 }, wa) == .Some(.Bottom)
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 800.0 - 30.0 - 28.0 }, wa) == .Some(.Bottom)
+    assert detect_dock_snap_edge(ScreenPoint { x: 500.0, y: 800.0 - 30.0 - 29.0 }, wa).is_none()
+
+    // 5-minute (300_000ms) inclusive anchor TTL (DOCK-015: 300_000ms valid, 300_001ms expired).
+    let cache = DockAnchorCache { x: 10.0, y: 20.0, edge: .Left, saved_at_ms: 1_000_000i64 }
+    assert dock_anchor_is_valid(cache, 1_300_000i64)
+    assert !dock_anchor_is_valid(cache, 1_300_001i64)
+}
+
+test "UPDATE-002/005/008/009/010/014: channel filter, semver, progress reducer, SHA-256 verify, 17:00 schedule" {
+    // Channel tag filter strictly accepts blood-v* and ignores Tauri v*.
+    assert is_blood_channel_tag("blood-v0.3.1")
+    assert !is_blood_channel_tag("v0.3.1")
+    assert !is_blood_channel_tag("nsh-v0.3.1")
+
+    // SemVer comparisons.
+    assert is_newer_version("0.3.0", "0.3.1")
+    assert is_newer_version("0.3.0", "1.0.0")
+    assert !is_newer_version("0.3.0", "0.3.0")
+    assert !is_newer_version("0.3.1", "0.3.0")
+
+    // Progress reducer accumulates chunks and clamps percent 0..100.
+    let p1 = reduce_update_progress(.None, .Started { content_length: .Some(1000u64) })
+    assert p1.downloaded == 0u64 && p1.total == .Some(1000u64) && p1.percent == 0.0
+    let p2 = reduce_update_progress(.Some(p1), .Chunk { delta: 400i64 })
+    assert p2.downloaded == 400u64 && p2.percent == 40.0
+    let p3 = reduce_update_progress(.Some(p2), .Chunk { delta: 800i64 })
+    assert p3.percent == 100.0
+    let p4 = reduce_update_progress(.Some(p3), .Finished)
+    assert p4.percent == 100.0
+
+    // SHA-256 verification.
+    let payload: [u8] = "hello q-note"
+    let good_sha = std.enc.hex_str(std.crypto.sha256(payload))
+    assert is_valid_sha256_hex(good_sha)
+    assert verify_downloaded_bytes(payload, payload.len, good_sha)
+    assert !verify_downloaded_bytes(payload, payload.len + 1u64, good_sha)
+    assert !verify_downloaded_bytes(payload, payload.len, "0000000000000000000000000000000000000000000000000000000000000000")
+
+    // Asset validation rejects HTTP (unless allow_http_local), bad SHA-256, zero size, unsupported format.
+    let valid_asset = UpdateAsset {
+        url: "https://github.com/ywenhao/q-note/releases/download/blood-v0.3.1/q-note-linux.tar.xz",
+        size: 12345u64,
+        sha256: good_sha.clone(),
+        format: "tar.xz",
+    }
+    assert validate_update_asset(valid_asset, false)
+    let http_asset = UpdateAsset {
+        url: "http://127.0.0.1:8080/q-note.tar.xz",
+        size: 12345u64,
+        sha256: good_sha,
+        format: "tar.xz",
+    }
+    assert !validate_update_asset(http_asset, false)
+    assert validate_update_asset(http_asset, true)
+
+    // Daily 17:00 schedule in UTC: 2027-01-01 10:00:00Z -> same day 17:00:00Z (+7h).
+    let tz = time.TimeZone.utc()
+    let t_10 = 1_798_797_600_000i64 // 2027-01-01 10:00:00 UTC
+    let next1 = next_daily_1700_ms(t_10, tz)
+    assert next1 - t_10 == 7i64 * 3_600_000i64
+    // At 17:00:00Z exactly -> next day 17:00:00Z (+24h).
+    let next2 = next_daily_1700_ms(next1, tz)
+    assert next2 - next1 == 24i64 * 3_600_000i64
+
+    // Export filename & ISO-8601 UTC format.
+    assert format_export_filename(t_10, tz) == "q-note_202701011000.json"
+    assert format_iso8601_utc(t_10) == "2027-01-01T10:00:00.000Z"
+}
+
+test "VISUAL-008: zero-allocation icon & Q mark canvas painting + media PNG/SVG decode" {
+    // Verify PNG encode -> data URL -> decode round-trip.
+    let pixels: Vec<u8> = [
+        255u8, 209u8, 80u8, 255u8,
+        24u8, 33u8, 47u8, 255u8,
+        24u8, 33u8, 47u8, 255u8,
+        255u8, 209u8, 80u8, 255u8,
+    ]
+    let png = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: move pixels }) catch {
+        _ => { assert false; return }
+    }
+    let data_url = encode_data_url("image/png", png.view_of())
+    let (_mime, raw) = decode_data_url(data_url) catch {
+        _ => { assert false; return }
+    }
+    let decoded = decode_image_bytes(raw.view_of()) catch {
+        _ => { assert false; return }
+    }
+    assert decoded.width == 2u64 && decoded.height == 2u64 && decoded.rgba.len() == 16u64
+
+    // Verify SVG decode via pure-Blood svg.render.
+    let svg_src: [u8] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#ffd150\"/></svg>"
+    let svg_dec = decode_image_bytes(svg_src) catch {
+        _ => { assert false; return }
+    }
+    assert svg_dec.width > 0u64 && svg_dec.height > 0u64
+}

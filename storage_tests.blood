@@ -1,0 +1,320 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood SQLite Storage, Migration, Schema Upgrade & Rollback Tests
+// Uses isolated temp directories ONLY (never touches ~/.q-note/q-note.db).
+// Maps to docs/TEST_CASES.md: DB-001..012.
+// ============================================================================
+
+priv fn make_test_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let root = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+    let dir = "$root/q-note-test-$tag-${std.time.wall_ns()}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn cleanup_test_dir(dir: str, files: Vec<str>) needs { std.sys.Fs } {
+    for f in files {
+        let p = "$dir/$f"
+        let _ = try std.sys.Fs.remove(p)
+        let _ = try std.sys.Fs.remove("$p-wal")
+        let _ = try std.sys.Fs.remove("$p-shm")
+        let _ = try std.sys.Fs.remove("$p.tmp")
+    }
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+test "DB-001: fresh SQLite initialization, CRUD, attachments cascade, flush & reopen" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("db001")
+        defer cleanup_test_dir(dir, ["q-note.db"])
+        let db_path = "$dir/q-note.db"
+
+        let st = Storage.new(db_path, .Zh)
+        let init_data = st.load_app_data() catch { _ => { assert false; return } }
+        assert init_data.notes.is_empty()
+        assert init_data.settings.language == .Zh
+
+        let note = Note {
+            id: "n-1",
+            content: "Hello SQLite",
+            color: "#d0ebff",
+            pinned: true,
+            sort_order: 0i64,
+            text_height: .Some(66i64),
+            attachments: [
+                NoteAttachment {
+                    id: "att-1",
+                    kind: .Image,
+                    source: .Data,
+                    value: "data:image/png;base64,AAAA",
+                    name: .Some("a.png"),
+                    created_at: 100i64,
+                },
+            ],
+            created_at: 100i64,
+            updated_at: 200i64,
+        }
+        st.save_note(note) catch { _ => { assert false; return } }
+        st.flush_database() catch { _ => { assert false; return } }
+
+        // Reopen with a brand new Storage instance to verify durability.
+        let st2 = Storage.new(db_path, .En)
+        let loaded = st2.load_app_data() catch { _ => { assert false; return } }
+        assert loaded.notes.len() == 1u64
+        assert loaded.notes[0u64].content == "Hello SQLite"
+        assert loaded.notes[0u64].text_height == .Some(66i64)
+        assert loaded.notes[0u64].attachments.len() == 1u64
+        assert loaded.notes[0u64].attachments[0u64].id == "att-1"
+
+        // Deleting note cascades attachments via FK.
+        st2.delete_note("n-1") catch { _ => { assert false; return } }
+        let after_del = st2.load_app_data() catch { _ => { assert false; return } }
+        assert after_del.notes.is_empty()
+    }
+}
+
+test "DB-002 & DB-003: legacy migration copies without touching source and never overwrites 0B dest" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("db002")
+        defer cleanup_test_dir(dir, ["legacy.db", "dest.db", "zero.db"])
+        let src_path = "$dir/legacy.db"
+        let dst_path = "$dir/dest.db"
+        let zero_path = "$dir/zero.db"
+
+        // Populate legacy DB.
+        let src_st = Storage.new(src_path, .En)
+        src_st.save_note(Note { id: "leg-1", content: "from legacy", created_at: 1i64, updated_at: 1i64 }) catch {
+            _ => { assert false; return }
+        }
+        src_st.flush_database() catch { _ => { assert false; return } }
+
+        // DB-002: migrate into missing destination.
+        let migrated = migrate_legacy_database_before_open(dst_path, [src_path.clone()], false) catch {
+            _ => { assert false; return }
+        }
+        assert migrated
+        assert std.sys.Fs.exists(src_path) ?? false
+        let dst_st = Storage.new(dst_path, .Zh)
+        let loaded = dst_st.load_app_data() catch { _ => { assert false; return } }
+        assert loaded.notes.len() == 1u64 && loaded.notes[0u64].id == "leg-1"
+
+        // DB-003: destination already exists as 0 bytes -> MUST NOT overwrite!
+        std.sys.Fs.write(zero_path, []) catch { _ => { assert false; return } }
+        let skipped = migrate_legacy_database_before_open(zero_path, [src_path.clone()], false) catch {
+            _ => { assert false; return }
+        }
+        assert !skipped
+        let zero_bytes = std.sys.Fs.read(zero_path) catch { _ => { assert false; return } }
+        assert zero_bytes.is_empty()
+    }
+}
+
+test "DB-004 & DB-005: active WAL legacy migration materializes uncheckpointed rows; fault leaves no partial file" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("db004")
+        defer cleanup_test_dir(dir, ["wal_src.db", "wal_dst.db", "fault_dst.db"])
+        let src_path = "$dir/wal_src.db"
+        let dst_path = "$dir/wal_dst.db"
+        let fault_path = "$dir/fault_dst.db"
+
+        // Open source DB in WAL mode and keep writer open WITHOUT checkpointing!
+        let db = bsqlite.Database.open_rw(src_path) catch { _ => { assert false; return } }
+        defer db.close()
+        let _ = db.exec("PRAGMA journal_mode = WAL") catch { _ => { assert false; return } }
+        let _ = db.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, content TEXT NOT NULL, color TEXT NOT NULL, pinned INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)") catch {
+            _ => { assert false; return }
+        }
+        let _ = db.exec("INSERT INTO notes VALUES ('wal-1', 'uncheckpointed wal row', '#fff9db', 1, 10, 20)") catch {
+            _ => { assert false; return }
+        }
+
+        // DB-005: injected migration copy fault leaves NO destination file.
+        let fail_res = try migrate_legacy_database_before_open(fault_path, [src_path.clone()], true)
+        assert fail_res is .Err(_)
+        assert !(std.sys.Fs.exists(fault_path) ?? true)
+
+        // DB-004: real migration while source WAL connection is still open materializes wal-1 cleanly!
+        let ok = migrate_legacy_database_before_open(dst_path, [src_path.clone()], false) catch {
+            _ => { assert false; return }
+        }
+        assert ok
+
+        let dst_st = Storage.new(dst_path, .Zh)
+        let loaded = dst_st.load_app_data() catch { _ => { assert false; return } }
+        assert loaded.notes.len() == 1u64
+        assert loaded.notes[0u64].id == "wal-1"
+        assert loaded.notes[0u64].content == "uncheckpointed wal row"
+        assert loaded.notes[0u64].pinned
+    }
+}
+
+test "DB-006 & DB-007: non-destructive v1 and v2 schema upgrades to v3" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("db006")
+        defer cleanup_test_dir(dir, ["v1.db", "v2.db"])
+        let v1_path = "$dir/v1.db"
+        let v2_path = "$dir/v2.db"
+
+        // Create v1 DB: only notes (no sort_order, no text_height) and no attachments.
+        {
+            let db = bsqlite.Database.open_rw(v1_path) catch { _ => { assert false; return } }
+            defer db.close()
+            let _ = db.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, content TEXT NOT NULL, color TEXT NOT NULL, pinned INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)") catch {
+                _ => { assert false; return }
+            }
+            let _ = db.exec("INSERT INTO notes VALUES ('v1-a', 'legacy v1', '#ffe8cc', 0, 100, 200)") catch {
+                _ => { assert false; return }
+            }
+        }
+        let st1 = Storage.new(v1_path, .En)
+        let d1 = st1.load_app_data() catch { _ => { assert false; return } }
+        assert d1.notes.len() == 1u64
+        assert d1.notes[0u64].id == "v1-a"
+        assert d1.notes[0u64].text_height.is_none()
+
+        // Now save a v3 note with text_height & attachment onto upgraded v1 DB.
+        let upgraded = Note {
+            id: "v1-a",
+            content: "legacy v1 updated",
+            color: "#d0ebff",
+            pinned: true,
+            sort_order: 0i64,
+            text_height: .Some(88i64),
+            attachments: [
+                NoteAttachment {
+                    id: "att-v3",
+                    kind: .File,
+                    source: .Path,
+                    value: "/tmp/file.txt",
+                    name: .Some("file.txt"),
+                    created_at: 300i64,
+                },
+            ],
+            created_at: 100i64,
+            updated_at: 300i64,
+        }
+        st1.save_note(upgraded) catch { _ => { assert false; return } }
+        let d1_after = st1.load_app_data() catch { _ => { assert false; return } }
+        assert d1_after.notes[0u64].text_height == .Some(88i64)
+        assert d1_after.notes[0u64].attachments.len() == 1u64
+
+        // Create v2 DB: has sort_order and attachments, missing text_height.
+        {
+            let db = bsqlite.Database.open_rw(v2_path) catch { _ => { assert false; return } }
+            defer db.close()
+            let _ = db.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, content TEXT NOT NULL, color TEXT NOT NULL, pinned INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)") catch {
+                _ => { assert false; return }
+            }
+            let _ = db.exec("CREATE TABLE attachments (id TEXT PRIMARY KEY, note_id TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, value TEXT NOT NULL, name TEXT, sort_order INTEGER NOT NULL, created_at INTEGER NOT NULL)") catch {
+                _ => { assert false; return }
+            }
+            let _ = db.exec("INSERT INTO notes VALUES ('v2-a', 'legacy v2', '#b2f2bb', 1, 0, 100, 200)") catch {
+                _ => { assert false; return }
+            }
+            let _ = db.exec("INSERT INTO attachments VALUES ('v2-att', 'v2-a', 'image', 'url', 'https://x.test/a.png', 'a.png', 0, 100)") catch {
+                _ => { assert false; return }
+            }
+        }
+        let st2 = Storage.new(v2_path, .Zh)
+        let d2 = st2.load_app_data() catch { _ => { assert false; return } }
+        assert d2.notes.len() == 1u64
+        assert d2.notes[0u64].attachments.len() == 1u64
+        assert d2.notes[0u64].attachments[0u64].value == "https://x.test/a.png"
+    }
+}
+
+test "DB-008..012: mid-transaction fault injection guarantees ACID rollback on all mutations" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("db008")
+        defer cleanup_test_dir(dir, ["acid.db"])
+        let db_path = "$dir/acid.db"
+
+        let st = Storage.new(db_path, .Zh)
+        let seed_a = Note {
+            id: "a",
+            content: "seed A",
+            color: "#fff9db",
+            pinned: true,
+            sort_order: 0i64,
+            attachments: [
+                NoteAttachment {
+                    id: "att-a",
+                    kind: .File,
+                    source: .Path,
+                    value: "/tmp/a.txt",
+                    name: .Some("a.txt"),
+                    created_at: 10i64,
+                },
+            ],
+            created_at: 10i64,
+            updated_at: 10i64,
+        }
+        let seed_b = Note {
+            id: "b",
+            content: "seed B",
+            color: "#d0ebff",
+            pinned: false,
+            sort_order: 1i64,
+            created_at: 20i64,
+            updated_at: 20i64,
+        }
+        st.save_note(seed_a.clone_note()) catch { _ => { assert false; return } }
+        st.save_note(seed_b.clone_note()) catch { _ => { assert false; return } }
+
+        // 1. Fault during save_note (DB-008): original note & attachments untouched.
+        st.inject_once(.SaveNoteAfterDeleteAttachments)
+        let mut_a = seed_a.clone_note()
+        mut_a.content = "CORRUPT"
+        mut_a.attachments = []
+        assert (try st.save_note(mut_a)) is .Err(_)
+        let after_save_err = st.load_app_data() catch { _ => { assert false; return } }
+        assert after_save_err.notes.len() == 2u64
+        assert after_save_err.notes[0u64].content == "seed A"
+        assert after_save_err.notes[0u64].attachments.len() == 1u64
+
+        // 2. Fault during delete_note (DB-009): note & attachments still present.
+        st.inject_once(.DeleteNoteAfterAttachments)
+        assert (try st.delete_note("a")) is .Err(_)
+        let after_del_err = st.load_app_data() catch { _ => { assert false; return } }
+        assert after_del_err.notes.len() == 2u64
+
+        // 3. Fault during delete_all_notes (DB-010): all notes still present.
+        st.inject_once(.DeleteAllAfterAttachments)
+        assert (try st.delete_all_notes()) is .Err(_)
+        let after_delall_err = st.load_app_data() catch { _ => { assert false; return } }
+        assert after_delall_err.notes.len() == 2u64
+
+        // 4. Fault during save_notes_order (DB-011): order untouched.
+        st.inject_once(.ReorderSecondNote)
+        let swapped: Vec<Note> = [
+            Note { id: "b", content: "seed B", color: "#d0ebff", pinned: true, sort_order: 0i64, created_at: 20i64, updated_at: 20i64 },
+            Note { id: "a", content: "seed A", color: "#fff9db", pinned: false, sort_order: 1i64, created_at: 10i64, updated_at: 10i64 },
+        ]
+        assert (try st.save_notes_order(swapped)) is .Err(_)
+        let after_ord_err = st.load_app_data() catch { _ => { assert false; return } }
+        assert after_ord_err.notes[0u64].id == "a" && after_ord_err.notes[0u64].pinned
+
+        // 5. Fault during replace_app_data (DB-012): original notes & settings intact.
+        st.inject_once(.ReplaceSecondNote)
+        let incoming = AppData {
+            notes: [
+                Note { id: "new1", content: "incoming 1", sort_order: 0i64, created_at: 99i64, updated_at: 99i64 },
+                Note { id: "new2", content: "incoming 2", sort_order: 1i64, created_at: 99i64, updated_at: 99i64 },
+            ],
+            settings: AppSettings { language: .En, always_on_top: false },
+        }
+        assert (try st.replace_app_data(incoming)) is .Err(_)
+        let after_rep_err = st.load_app_data() catch { _ => { assert false; return } }
+        assert after_rep_err.notes.len() == 2u64
+        assert after_rep_err.notes[0u64].id == "a"
+        assert after_rep_err.settings.language == .Zh
+
+        // 6. Database remains completely writable after all rollbacks!
+        st.save_note(Note { id: "c", content: "post-rollback ok", sort_order: 2i64, created_at: 30i64, updated_at: 30i64 }) catch {
+            _ => { assert false; return }
+        }
+        let final_d = st.load_app_data() catch { _ => { assert false; return } }
+        assert final_d.notes.len() == 3u64
+    }
+}

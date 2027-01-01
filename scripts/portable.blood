@@ -1,0 +1,328 @@
+// Pure-Blood portable packager & release manifest generator for Q Note.
+// Run from the repository root. Also bootstraps wgpu-native on Linux before
+// the app's native dependencies are available.
+namespace q_note.portable
+
+const APP_VERSION: str = "0.3.0"
+const RELEASE_TAG: str = "blood-v0.3.0"
+const REPO_SLUG: str = "ywenhao/q-note"
+const BUNDLE_BUILD: str = "3"
+const WGPU: str = "v29.0.1.1"
+
+struct Asset {
+    name: str
+    sha256: str
+}
+
+fn platform() -> str fails { std.sys.IoError } {
+    let arch = std.os.host_arch_raw() ?? fail std.sys.io(.Invalid, "Unknown CPU architecture")
+    match (std.os.target(), arch) {
+        (.Linux, .X86_64) => "linux-x86_64"
+        (.Linux, .Aarch64) => "linux-arm64"
+        (.MacOs, .Aarch64) => "macos-arm64"
+        (.Windows, .X86_64) => "windows-x86_64"
+        _ => fail std.sys.io(.Invalid, "Unsupported packaging platform")
+    }
+}
+
+fn renderer(target: str) -> Asset fails { std.sys.IoError } {
+    match target {
+        "linux-x86_64" => Asset {
+            name: "wgpu-linux-x86_64-release.zip"
+            sha256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+        }
+        "linux-arm64" => Asset {
+            name: "wgpu-linux-aarch64-release.zip"
+            sha256: "015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a"
+        }
+        _ => fail std.sys.io(.Invalid, "--renderer-only requires Linux")
+    }
+}
+
+fn run(program: str, move args: Vec<str>, move output: std.sys.Stream)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stdout = move output
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        fail std.sys.io(.Invalid, "$program ${std.text.join(cmd.args, " ")}")
+    }
+}
+
+fn try_run(program: str, move args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = std.sys.Process.run_status(cmd) ?? return
+}
+
+fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4194304u64)
+    let h = std.crypto.Sha256.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, 4194304u64)?
+        if n == 0u64 { break }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_str(h.finish())
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    st.len
+}
+
+fn verify(path: str, asset: Asset) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = sha256_file(path)?
+    if digest != asset.sha256 { fail std.sys.io(.Invalid, "SHA-256 mismatch for $path") }
+}
+
+fn download(repo: str, tag: str, asset: Asset) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build/downloads")?
+    let cache = std.sys.Fs.resolve("build/downloads")?
+    let path = std.path.join(cache, asset.name)
+    if std.sys.Fs.exists(path)? {
+        verify(path, asset)?
+        return path
+    }
+    let tmp = std.r#test.TempDir.new_in(cache, "download")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let file = tmp.join(asset.name)?
+    let url = "https://github.com/$repo/releases/download/$tag/${asset.name}"
+    run("curl", ["-fsSL", "--retry", "3", "--max-time", "120", "-o", file.clone(), url], .Inherit)?
+    verify(file, asset)?
+    std.sys.Fs.rename(file, path)?
+    path
+}
+
+fn macos_info_plist() -> str {
+    let lines: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\"",
+        "    \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "    <key>CFBundleIdentifier</key>",
+        "    <string>io.github.ywenhao.qnote</string>",
+        "    <key>CFBundleName</key>",
+        "    <string>Q Note</string>",
+        "    <key>CFBundleDisplayName</key>",
+        "    <string>Q Note</string>",
+        "    <key>CFBundleDevelopmentRegion</key>",
+        "    <string>en</string>",
+        "    <key>CFBundleLocalizations</key>",
+        "    <array>",
+        "        <string>en</string>",
+        "        <string>zh-Hans</string>",
+        "    </array>",
+        "    <key>CFBundleExecutable</key>",
+        "    <string>q-note</string>",
+        "    <key>CFBundleIconFile</key>",
+        "    <string>AppIcon</string>",
+        "    <key>CFBundlePackageType</key>",
+        "    <string>APPL</string>",
+        "    <key>CFBundleVersion</key>",
+        "    <string>$BUNDLE_BUILD</string>",
+        "    <key>CFBundleShortVersionString</key>",
+        "    <string>$APP_VERSION</string>",
+        "    <key>LSMinimumSystemVersion</key>",
+        "    <string>15.0</string>",
+        "    <key>NSHighResolutionCapable</key>",
+        "    <true/>",
+        "</dict>",
+        "</plist>",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+fn linux_desktop_entry() -> str {
+    let lines: Vec<str> = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Q Note",
+        "Comment=Compact desktop note board for snippets, images, links, and local paths",
+        "Exec=q-note",
+        "Icon=q-note",
+        "Categories=Utility;",
+        "Terminal=false",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+fn install(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dest)? {
+        std.sys.Fs.remove_tree(dest)?
+    }
+    std.sys.Fs.rename(src, dest)?
+}
+
+fn pack(target: str, binary: str, name: str, win_cross: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("dist")?
+    let out = std.sys.Fs.resolve("dist")?
+    let tmp = std.r#test.TempDir.new_in(out, "portable")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = "q-note-$target"
+    let dist = tmp.join(base)?
+    let app = std.path.join(dist, "Q Note.app")
+    let mac = !win_cross && (std.os.target() is .MacOs)
+    let is_linux_pkg = !win_cross && (std.os.target() is .Linux)
+    let is_win_pkg = win_cross || (std.os.target() is .Windows)
+    let subdir = if mac { "Q Note.app/Contents/MacOS" } else { "" }
+    let folder = std.path.join(dist, subdir)
+    std.sys.Fs.make_dir_all(folder)?
+    let exe = std.path.join(folder, name)
+    let _ = std.sys.Fs.copy_file(binary, exe)?
+
+    if is_linux_pkg {
+        let zip = download("gfx-rs/wgpu-native", WGPU, renderer(target)?)?
+        let lib_path = std.path.join(folder, "libwgpu_native.so")
+        run("unzip", ["-p", zip, "lib/libwgpu_native.so"], .File { path: lib_path.clone() })?
+        try_run("strip", ["--strip-unneeded", lib_path])
+        try_run("strip", ["--strip-unneeded", exe.clone()])
+        run("patchelf", ["--set-rpath", r#"$ORIGIN"#, exe.clone()], .Inherit)?
+        let _ = std.sys.Fs.copy_file("assets/icon.png", std.path.join(dist, "q-note.png"))?
+        std.sys.write_text(std.path.join(dist, "q-note.desktop"), linux_desktop_entry())?
+    }
+    if mac {
+        let res = std.path.join(app, "Contents/Resources")
+        std.sys.Fs.make_dir_all(res)?
+        std.sys.write_text(std.path.join(app, "Contents/Info.plist"), macos_info_plist())?
+        let _ = std.sys.Fs.copy_file("assets/AppIcon.icns", std.path.join(res, "AppIcon.icns"))?
+        try_run("strip", ["-x", exe.clone()])
+        run("codesign", ["--force", "--sign", "-", app], .Inherit)?
+    }
+
+    let licenses = std.path.join(dist, "licenses")
+    std.sys.Fs.make_dir_all(licenses)?
+    let notice_files: Vec<str> = if is_linux_pkg {
+        ["blood.txt", "unicode.txt", "wgpu-native.txt"]
+    } else {
+        ["blood.txt", "unicode.txt"]
+    }
+    for notice in notice_files {
+        let _ = std.sys.Fs.copy_file("docs/licenses/$notice", std.path.join(licenses, notice))?
+    }
+    let _ = std.sys.Fs.copy_file("docs/NOTICE.md", std.path.join(dist, "NOTICE.md"))?
+    let _ = std.sys.Fs.copy_file("LICENSE", std.path.join(dist, "LICENSE"))?
+
+    if !win_cross {
+        run(exe.clone(), ["--version"], .Inherit)?
+        run(exe, ["--help"], .Inherit)?
+    }
+
+    let archive = if is_linux_pkg { "$base.tar.xz" } else { "$base.zip" }
+    let file = tmp.join(archive)?
+    if mac {
+        run("ditto", ["-c", "-k", "--keepParent", dist.clone(), file.clone()], .Inherit)?
+    } else if win_cross {
+        // Cross-packaging Windows zip on Linux using zip CLI.
+        let cmd = std.sys.command("zip")
+        cmd.args = ["-r", "-q", file.clone(), base.clone()]
+        cmd.cwd = tmp.path()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let res = std.sys.Process.run_status(cmd)?
+        if !(res.status is .Code { code: 0 }) {
+            fail std.sys.io(.Invalid, "zip failed")
+        }
+    } else if is_win_pkg {
+        run("tar", ["-acf", file.clone(), "-C", tmp.path(), base.clone()], .Inherit)?
+    } else {
+        run("tar", ["-cJf", file.clone(), "-C", tmp.path(), base.clone()], .Inherit)?
+    }
+    let dest = std.path.join(out, base)
+    install(dist, dest)?
+    std.sys.Fs.rename(file, std.path.join(out, archive))?
+    let ready = std.path.join(std.path.join(dest, subdir), name)
+    std.sys.Stdio.write_out("Ready: $ready\n")?
+}
+
+fn generate_manifest(dir: str, tag: str, version: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let archives = Vec.new<str>()
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        if e.name.starts_with("q-note-") && (e.name.ends_with(".tar.xz") || e.name.ends_with(".zip")) {
+            archives.push(e.name.clone())
+        }
+    }
+    archives.sort()
+
+    let sum_lines = Vec.new<str>()
+    let plat_entries = Vec.new<str>()
+    for arch_name in archives {
+        let full = std.path.join(dir, arch_name)
+        let sha = sha256_file(full)?
+        let sz = file_size(full)?
+        sum_lines.push("$sha  $arch_name")
+
+        let key = if arch_name.contains("linux-x86_64") { "linux-x86_64" }
+            else if arch_name.contains("linux-arm64") { "linux-arm64" }
+            else if arch_name.contains("macos-arm64") { "macos-arm64" }
+            else if arch_name.contains("windows-x86_64") { "windows-x86_64" }
+            else { "" }
+        let fmt = if arch_name.ends_with(".tar.xz") { "tar.xz" } else { "zip" }
+        if !key.is_empty() {
+            let url = "https://github.com/$REPO_SLUG/releases/download/$tag/$arch_name"
+            plat_entries.push("    \"$key\": {\n      \"url\": \"$url\",\n      \"size\": $sz,\n      \"sha256\": \"$sha\",\n      \"format\": \"$fmt\"\n    }")
+        }
+    }
+
+    let sums_text = if sum_lines.is_empty() { "" } else { "${std.text.join(sum_lines, "\n")}\n" }
+    std.sys.write_text(std.path.join(dir, "SHA256SUMS"), sums_text)?
+
+    let manifest = "{\n  \"tag\": \"$tag\",\n  \"version\": \"$version\",\n  \"release_url\": \"https://github.com/$REPO_SLUG/releases/tag/$tag\",\n  \"platforms\": {\n${std.text.join(plat_entries, ",\n")}\n  }\n}\n"
+    std.sys.write_text(std.path.join(dir, "blood-latest.json"), manifest)?
+    std.sys.Stdio.write_out("Generated SHA256SUMS and blood-latest.json in $dir\n")?
+}
+
+fn build(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if args.len() >= 1u64 && args[0u64] == "--manifest" {
+        let dir = if args.len() >= 2u64 { args[1u64].clone() } else { "dist" }
+        let tag = if args.len() >= 3u64 { args[2u64].clone() } else { RELEASE_TAG }
+        let ver = if args.len() >= 4u64 { args[3u64].clone() } else { APP_VERSION }
+        generate_manifest(dir, tag, ver)?
+        return
+    }
+    if args.len() == 2u64 && args[0u64] == "--windows-cross" {
+        pack("windows-x86_64", args[1u64], "q-note.exe", true)?
+        return
+    }
+    let target = platform()?
+    if args.len() == 1u64 && args[0u64] == "--renderer-only" {
+        let path = download("gfx-rs/wgpu-native", WGPU, renderer(target)?)?
+        std.sys.Stdio.write_out("$path\n")?
+        return
+    }
+    let name = if std.os.target() is .Windows { "q-note.exe" } else { "q-note" }
+    let binary = if args.is_empty() { "build/$name" }
+        else if args.len() == 2u64 && args[0u64] == "--binary" { args[1u64].clone() }
+        else { fail std.sys.io(.Invalid, "Usage: portable [--binary PATH | --windows-cross EXE | --renderer-only | --manifest DIR TAG VER]") }
+    pack(target, binary, name, false)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            build(std.os.args())?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                1u8
+            }
+        }
+    }
+}

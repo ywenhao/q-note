@@ -1,0 +1,799 @@
+namespace q_note
+
+// ============================================================================
+// Main Board Window View — Strictly implements FEATURES.md §§3.3, 4, 5, 15.
+// Background: #ffd150 + top white 34% -> 0% at 46% height vertical gradient,
+// 12px radius, pad 8/10/28, max content column 980px.
+// ============================================================================
+
+priv fn paint_main_bg_gradient(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    // Smooth vertical gradient from top white 34% to transparent at 46% height (non-overlapping exact integer bands).
+    let grad_h = h * 0.46
+    let bands = 64u64
+    for i in 0u64..bands {
+        let t = (i.to_f32() + 0.5) / bands.to_f32()
+        let a = 0.34f32 * (1.0 - t)
+        let y0 = ((i.to_f32() * grad_h) / bands.to_f32()).floor()
+        let y1 = (((i + 1u64).to_f32() * grad_h) / bands.to_f32()).floor()
+        if y1 <= y0 { continue }
+        let col = rgba_color(0xFFFFFFu32, a)
+        c.tri_solid(ui.canvas.Pt { x: 0.0, y: y0 }, ui.canvas.Pt { x: w, y: y0 }, ui.canvas.Pt { x: w, y: y1 }, col, 0u32)
+        c.tri_solid(ui.canvas.Pt { x: 0.0, y: y0 }, ui.canvas.Pt { x: w, y: y1 }, ui.canvas.Pt { x: 0.0, y: y1 }, col, 0u32)
+    }
+}
+
+pub fn draw_main_window(s: AppState, mut v: ui.View<Msg>, now_ms: i64) {
+    let tr = strings(s.settings.language)
+    let vp_w = v.width()
+    let vp_h = v.height()
+    let col_w = std.num.min(CONTENT_COLUMN_MAX_W, std.num.max(200.0f32, vp_w - 20.0))
+
+    let shell_st = v.style(ui.Style {
+        bg: .Some(rgb_color(COLOR_APP_BG)),
+        radius: WINDOW_RADIUS,
+        clip_children: true,
+    })
+
+    v.stack("main-root", ui.Box { w: .Fill, h: .Fill, style: shell_st }) { mut v =>
+        // Global keyboard shortcuts.
+        v.key(.Escape, ui.Mods {}, .CloseCardMenu)
+
+        // Subtle top-down white gradient overlay over #ffd150 background (FEATURES.md §15).
+        v.canvas_static("bg-grad", ui.Size { w: vp_w, h: vp_h }) { mut c =>
+            paint_main_bg_gradient(mut c)
+        }
+
+        // Right-clicking empty background closes any open card menu and NEVER opens a card menu (MENU-001).
+        v.rect("empty-bg-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Right, .. } => ui.Reply.Send(.CloseCardMenu)
+                .Down { button: .Left, .. } => {
+                    if s.card_menu.open {
+                        ui.Reply.Send(.CloseCardMenu)
+                    } else if !s.color_popover_note_id.is_empty() {
+                        ui.Reply.Send(.CloseColorPopover)
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                _ => ui.Reply.Pass
+            }
+        }
+
+        // Main layout container: pad top 8, left/right 10, bottom 28 (FEATURES.md §4).
+        v.col("main-shell", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+        }.with_pad(ui.Insets { top: 8.0, right: 10.0, bottom: 28.0, left: 10.0 })) { mut v =>
+            v.col("app-column", ui.Box { w: ui_fixed(col_w), h: .Fill }) { mut v =>
+                draw_main_titlebar(s, mut v, tr, now_ms)
+                draw_main_toolbar(s, mut v, tr)
+                if s.notes.is_empty() {
+                    draw_empty_state(mut v, tr)
+                } else {
+                    draw_note_list(s, mut v, tr, col_w, now_ms)
+                }
+            }
+        }
+
+        // Fixed bottom status summary (7px from bottom, centered, 12px) & 28x28 Q dock button (right 14px, bottom 22px).
+        draw_bottom_status_bar(s, mut v, now_ms)
+
+        // Color popover overlay (4x3 swatches, anchored near color button, above all cards, CARD-012/013).
+        if !s.color_popover_note_id.is_empty() {
+            draw_color_popover(s, mut v, vp_w, vp_h)
+        }
+
+        // Card right-click context menu overlay (MENU-001..004).
+        if s.card_menu.open {
+            draw_card_context_menu(s, mut v, tr)
+        }
+
+        // Frameless corner resize handle (bottom-right) for custom window resizing [300..1000]x[450..800].
+        draw_window_resize_corner(s, mut v, .Main, now_ms)
+
+        // Modals (Settings, Delete All confirm, Update confirm/progress).
+        match s.modal {
+            .Settings => draw_settings_modal(s, mut v, now_ms)
+            .ConfirmDeleteAll => draw_confirm_delete_all_modal(s, mut v)
+            .UpdateConfirm => draw_update_confirm_modal(s, mut v, now_ms)
+            .UpdateProgress => draw_update_progress_modal(s, mut v)
+            .None => {}
+        }
+
+        // Image preview overlay on Main window.
+        draw_image_preview(s, mut v, .Main)
+
+        // Toast overlay (non-blocking, 1700ms).
+        draw_toast(s, mut v)
+    }
+}
+
+priv fn draw_main_titlebar(s: AppState, mut v: ui.View<Msg>, tr: Strings, now_ms: i64) {
+    // 24px title area + 4px bottom gap; 22px Q mark + 15.12px bold title + 18x18 control pill (FEATURES.md §3.3).
+    v.row("top-bar", ui.Box {
+        w: .Fill,
+        h: ui_fixed(24.0),
+        gap: 6.0,
+        align: .Center,
+        justify: .SpaceBetween,
+    }) { mut v =>
+        v.row("brand-drag", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center }) { mut v =>
+            v.on_drag { ev =>
+                if ev.kind == .Move {
+                    .Some(.MoveWindow {
+                        target: .Main,
+                        x: s.main_x + ev.dx,
+                        y: s.main_y + ev.dy,
+                        now_ms,
+                    })
+                } else {
+                    .None
+                }
+            }
+            q_mark_view(mut v, "q-logo", 22.0)
+            let title_st = v.style(ui.Style {
+                color: .Some(rgb_color(COLOR_TEXT_TITLE)),
+                font: ui_font(15.12, true),
+            })
+            v.text("app-title", tr.app_title, title_st)
+        }
+        draw_window_controls(
+            mut v,
+            s.settings.always_on_top,
+            move Msg.ToggleAlwaysOnTop,
+            move Msg.MinimizeWindow { target: .Main },
+            move Msg.CloseMainWindow,
+        )
+    }
+    v.rect("title-gap", ui.Box { w: .Fill, h: ui_fixed(4.0) })
+}
+
+priv fn draw_main_toolbar(s: AppState, mut v: ui.View<Msg>, tr: Strings) {
+    // Toolbar: pad 3px, radius 8px, gap 4px, mb 7px; buttons 26px tall, 13px icon, white 46% bg (FEATURES.md §4).
+    let bar_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.14)),
+        border: .Some(rgba_color(0xFFFFFFu32, 0.32)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.all(3.0),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.46)),
+        hover_bg: .Some(rgba_color(0xFFFFFFu32, 0.68)),
+        pressed_bg: .Some(rgba_color(0xFFFFFFu32, 0.82)),
+        border: .Some(rgba_color(0x3C3C43u32, 0.08)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+    })
+    let del_disabled = s.notes.is_empty()
+    let del_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.46)),
+        hover_bg: .Some(if del_disabled { rgba_color(0xFFFFFFu32, 0.46) } else { rgba_color(0xFFFFFFu32, 0.68) }),
+        border: .Some(rgba_color(0x3C3C43u32, 0.08)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        opacity: if del_disabled { 0.46 } else { 1.0 },
+    })
+
+    v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: bar_st }) { mut v =>
+        // 1. New note
+        v.row("btn-new", ui.Box { w: ui_fixed(26.0), h: ui_fixed(26.0), align: .Center, justify: .Center, style: btn_st }) { mut v =>
+            v.on_click(.OpenNewNote)
+            icon_view(mut v, "ic", .Plus, 13.0, rgba_color(COLOR_TEXT_TITLE, 0.85))
+        }
+        // 2. Delete all (disabled when 0 notes)
+        v.row("btn-delete-all", ui.Box { w: ui_fixed(26.0), h: ui_fixed(26.0), align: .Center, justify: .Center, style: del_st }) { mut v =>
+            if !del_disabled {
+                v.on_click(.OpenConfirmDeleteAll)
+            }
+            icon_view(mut v, "ic", .Trash, 13.0, rgb_color(COLOR_DANGER))
+        }
+        // 3. Settings (with red update badge when available)
+        v.stack("btn-settings-wrap", ui.Box { w: ui_fixed(26.0), h: ui_fixed(26.0) }) { mut v =>
+            v.row("btn-settings", ui.Box { w: ui_fixed(26.0), h: ui_fixed(26.0), align: .Center, justify: .Center, style: btn_st }) { mut v =>
+                v.on_click(.OpenSettings)
+                icon_view(mut v, "ic", .Settings, 13.0, rgba_color(COLOR_TEXT_TITLE, 0.85))
+            }
+            if s.update.available.is_some() {
+                v.row("badge-pos", ui.Box { w: .Fill, h: .Hug, justify: .End }.with_pad(ui.Insets { top: 3.0, right: 3.0, bottom: 0.0, left: 0.0 })) { mut v =>
+                    let dot_st = v.style(ui.Style { bg: .Some(rgb_color(COLOR_DANGER)), radius: 3.0 })
+                    v.rect("update-dot", ui.Box { w: ui_fixed(6.0), h: ui_fixed(6.0), style: dot_st })
+                }
+            }
+        }
+        // 4. Target Language toggle
+        v.row("btn-lang", ui.Box { w: .Hug, h: ui_fixed(26.0), gap: 5.0, align: .Center, justify: .Center, style: btn_st }.with_pad_xy(7.0, 0.0)) { mut v =>
+            v.on_click(.ToggleLanguage)
+            icon_view(mut v, "ic", .Languages, 13.0, rgba_color(COLOR_TEXT_TITLE, 0.85))
+            let lang_st = v.style(ui.Style {
+                color: .Some(rgba_color(COLOR_TEXT_TITLE, 0.86)),
+                font: ui_font(12.5, false),
+            })
+            v.text("lbl", tr.target_language, lang_st)
+        }
+    }
+    v.rect("toolbar-gap", ui.Box { w: .Fill, h: ui_fixed(7.0) })
+}
+
+priv fn draw_empty_state(mut v: ui.View<Msg>, tr: Strings) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(rgb_color(COLOR_TEXT_TITLE)),
+        hover_bg: .Some(rgba_color(COLOR_TEXT_TITLE, 0.82)),
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    v.col("empty-state", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        q_mark_view(mut v, "empty-q", 44.0)
+        let t_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(15.0, true) })
+        let b_st = v.style(ui.Style { color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.72)), font: ui_font(12.5, false) })
+        v.text("title", tr.empty_title, t_st)
+        v.text("body", tr.no_notes_body, b_st)
+        v.row("empty-new-btn", ui.Box { w: .Hug, h: ui_fixed(30.0), gap: 6.0, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+            v.on_click(.OpenNewNote)
+            icon_view(mut v, "ic", .Plus, 13.0, rgb_color(0xFFFFFFu32))
+            let ls = v.style(ui.Style { color: .Some(rgb_color(0xFFFFFFu32)), font: ui_font(13.0, true) })
+            v.text("lbl", tr.empty_action, ls)
+        }
+    }
+}
+
+priv fn draw_note_list(s: AppState, mut v: ui.View<Msg>, tr: Strings, col_w: f32, now_ms: i64) {
+    v.scroll("note-list", ui.Box { w: .Fill, h: .Fill, gap: CARD_GAP }.with_pad(ui.Insets { top: 0.0, right: 0.0, bottom: 10.0, left: 0.0 })) { mut v =>
+        for i in 0u64..s.notes.len() {
+            draw_note_card(s, mut v, s.notes[i], i, tr, col_w, now_ms)
+        }
+    }
+}
+
+priv fn draw_note_card(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    note: Note,
+    idx: u64,
+    tr: Strings,
+    col_w: f32,
+    now_ms: i64,
+) {
+    let note_id = note.id.clone()
+    let bg_hex = parse_hex_color(note.color, 0xFFF9DBu32)
+    let is_dragging = s.dragging_note_id == note_id
+    let is_drop_target = !s.dragging_note_id.is_empty() && s.drag_target_note_id == note_id
+    let is_resizing = s.resizing_note_id == note_id
+
+    // Exact measured wrapped line calculation for current card width (CARD-001..005).
+    let text_avail_w = std.num.max(40.0f32, col_w - CARD_PAD_LEFT - CARD_PAD_RIGHT - 2.0)
+    let card_font = ui_font_lh(CARD_FONT_SIZE, CARD_LINE_HEIGHT, false)
+    let has_content = !note.content.trim().is_empty()
+    let wrapped = if has_content {
+        wrap_text_measured(mut v, note.content, card_font, text_avail_w)
+    } else {
+        Vec.new<str>()
+    }
+    let (img_count, file_count) = count_attachment_kinds(note.attachments)
+    let active_text_h = if is_resizing && s.resize_preview_h.is_some() {
+        s.resize_preview_h
+    } else {
+        note.text_height
+    }
+    let layout = compute_card_layout(has_content, wrapped.len(), active_text_h, img_count, file_count)
+
+    let border_col = if is_drop_target {
+        rgb_color(COLOR_ACCENT)
+    } else if note.pinned {
+        rgba_color(COLOR_ACCENT, 0.36)
+    } else {
+        rgba_color(0xFFFFFFu32, 0.55)
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(rgb_color(bg_hex)),
+        border: .Some(border_col),
+        border_w: if note.pinned || is_drop_target { 1.5 } else { 1.0 },
+        radius: CONTROL_RADIUS,
+        opacity: if is_dragging { 0.32 } else { 1.0 },
+    })
+
+    // Collect visible image and file attachments preserving original order.
+    let all_images = Vec.new<NoteAttachment>()
+    let vis_files = Vec.new<NoteAttachment>()
+    for att in note.attachments {
+        match att.kind {
+            .Image => all_images.push(att.clone_item())
+            .File => {
+                if vis_files.len() < CARD_MAX_VISIBLE_FILES {
+                    vis_files.push(att.clone_item())
+                }
+            }
+        }
+    }
+
+    let card_scope_id = v.scope_id().child("card-$idx")
+    let card_hovered = v.hover_within(card_scope_id)
+        || s.hovered_card_id == note_id
+        || s.action_bar_note_id == note_id
+        || s.color_popover_note_id == note_id
+    let actions_open = s.action_bar_note_id == note_id || s.color_popover_note_id == note_id
+
+    v.stack("card-$idx", ui.Box { w: .Fill, h: ui_fixed(layout.outer_h), style: card_st }) { mut v =>
+        // Card body hit/right-click/drag-sort handler.
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Right, .. } => ui.Reply.Send(.OpenCardMenu {
+                    note_id: note_id.clone(),
+                    x: ev.rect.x + ev.x,
+                    y: ev.rect.y + ev.y,
+                })
+                .Down { button: .Left, .. } => ui.Reply.Pass
+                .Move => {
+                    if !s.dragging_note_id.is_empty() && s.dragging_note_id != note_id {
+                        let place = if ev.y < ev.rect.h * 0.5 { DropPlacement.Before } else { DropPlacement.After }
+                        ui.Reply.Send(.UpdateNoteDragTarget { target_id: note_id.clone(), placement: place })
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Leave => {
+                    if actions_open && s.color_popover_note_id != note_id {
+                        ui.Reply.Send(.ScheduleCloseActionBar { note_id: note_id.clone(), now_ms })
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                _ => ui.Reply.Pass
+            }
+        }
+
+        // Card body content area (pad top 10, right 28, bottom 9, left 10).
+        v.col("body", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: CARD_SECTION_GAP,
+        }.with_pad(ui.Insets {
+            top: CARD_PAD_TOP,
+            right: CARD_PAD_RIGHT,
+            bottom: CARD_PAD_BOTTOM,
+            left: CARD_PAD_LEFT,
+        })) { mut v =>
+            // Click copies note; dragging body reorders note (COPY-001..005, ORDER-004..008).
+            v.on_click(.CopyNote { note_id: note_id.clone(), from_body: true, now_ms })
+            v.on_drag { ev =>
+                match ev.kind {
+                    .Start => .Some(.StartNoteDrag { note_id: note_id.clone() })
+                    .End => .Some(.FinishNoteDrag { now_ms })
+                    .Cancel => .Some(.CancelNoteDrag)
+                    .Move => .None
+                }
+            }
+
+            // 1. Text lines (or "Image note" placeholder when text empty & images exist).
+            if layout.has_text_row {
+                let text_col = if has_content { rgb_color(COLOR_TEXT_TITLE) } else { rgba_color(0x1F2937u32, 0.58) }
+                let txt_st = v.style(ui.Style {
+                    color: .Some(text_col),
+                    font: card_font,
+                })
+                v.col("text-lines", ui.Box { w: .Fill, h: ui_fixed(layout.visible_text_h) }) { mut v =>
+                    if !has_content {
+                        v.text("img-only", tr.image_only, txt_st)
+                    } else {
+                        let show_n = std.num.min(layout.visible_lines, wrapped.len())
+                        for li in 0u64..show_n {
+                            let line_str = if layout.truncated && li + 1u64 == show_n {
+                                truncate_line_ellipsis(mut v, wrapped[li], card_font, text_avail_w)
+                            } else {
+                                wrapped[li].clone()
+                            }
+                            v.row("ln-$li", ui.Box { w: .Fill, h: ui_fixed(CARD_LINE_HEIGHT), align: .Center }) { mut v =>
+                                v.text("t", line_str, txt_st)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Visible image thumbnails (max 4, 58x58px, clicking opens preview without copying).
+            if layout.visible_images > 0u64 {
+                let thumb_st = v.style(ui.Style {
+                    bg: .Some(rgba_color(0xFFFFFFu32, 0.52)),
+                    border: .Some(rgba_color(0x1D2735u32, 0.14)),
+                    hover_bg: .Some(rgba_color(0xFFFFFFu32, 0.78)),
+                    border_w: 1.0,
+                    radius: 7.0,
+                    clip_children: true,
+                })
+                v.row("images", ui.Box { w: .Fill, h: ui_fixed(CARD_IMAGE_H), gap: 8.0 }) { mut v =>
+                    for ii in 0u64..layout.visible_images {
+                        let att = all_images[ii]
+                        let preview_imgs = clone_attachments(all_images)
+                        v.row("thumb-$ii", ui.Box {
+                            w: ui_fixed(CARD_IMAGE_H),
+                            h: ui_fixed(CARD_IMAGE_H),
+                            align: .Center,
+                            justify: .Center,
+                            style: thumb_st,
+                        }) { mut v =>
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { button: .Left, .. } => ui.Reply.Send(.OpenPreview {
+                                        host: .Main,
+                                        images: clone_attachments(preview_imgs),
+                                        index: ii,
+                                    })
+                                    _ => ui.Reply.Take
+                                }
+                            }
+                            match s.image_cache.lookup(att.value) {
+                                .Some(ce) => {
+                                    if ce.main_slot_id > 0u32 && !ce.failed {
+                                        v.image("img", ui.Size { w: CARD_IMAGE_H, h: CARD_IMAGE_H }, ui.ImageId { raw: ce.main_slot_id })
+                                    } else {
+                                        icon_view(mut v, "ph", .Image, 18.0, rgba_color(COLOR_TEXT_PRIMARY, 0.45))
+                                    }
+                                }
+                                .None => icon_view(mut v, "ph", .Image, 18.0, rgba_color(COLOR_TEXT_PRIMARY, 0.45))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Visible file chips (max 3, 30px tall, 6px gap, clicking does NOT copy).
+            if !vis_files.is_empty() {
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(rgba_color(0xFFFFFFu32, 0.5)),
+                    border: .Some(rgba_color(0x3C3C43u32, 0.12)),
+                    border_w: 1.0,
+                    radius: CONTROL_RADIUS,
+                    pad: ui.Insets.xy(8.0, 0.0),
+                })
+                let file_txt_st = v.style(ui.Style {
+                    color: .Some(rgba_color(COLOR_TEXT_TITLE, 0.78)),
+                    font: ui_font(11.8, false),
+                })
+                v.col("files", ui.Box { w: .Fill, h: .Hug, gap: CARD_FILE_GAP }) { mut v =>
+                    for fi in 0u64..vis_files.len() {
+                        let f_label = display_attachment_name(vis_files[fi])
+                        v.row("file-$fi", ui.Box { w: .Fill, h: ui_fixed(CARD_FILE_H), gap: 6.0, align: .Center, style: chip_st }) { mut v =>
+                            v.on_input { move _ev => ui.Reply.Take }
+                            icon_view(mut v, "ic", .File, 12.0, rgba_color(COLOR_TEXT_TITLE, 0.62))
+                            v.text("name", f_label, file_txt_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Top-left pinned badge (14px circle, CARD-009).
+        if note.pinned {
+            v.row("pin-badge-pos", ui.Box { w: .Hug, h: .Hug }.with_pad(ui.Insets { top: 2.0, right: 0.0, bottom: 0.0, left: 2.0 })) { mut v =>
+                let badge_st = v.style(ui.Style { bg: .Some(rgba_color(0xFFFFFFu32, 0.52)), radius: 7.0 })
+                v.row("pin-badge", ui.Box { w: ui_fixed(14.0), h: ui_fixed(14.0), align: .Center, justify: .Center, style: badge_st }) { mut v =>
+                    icon_view(mut v, "ic", .Pin, 8.0, rgb_color(COLOR_ACCENT))
+                }
+            }
+        }
+
+        // Right-edge 20px left-arrow & expandable 5-button action bar (FEATURES.md §5.4, CARD-010/011).
+        if card_hovered || actions_open {
+            draw_card_action_dock(mut v, note, actions_open, now_ms)
+        }
+
+        // Bottom-right 24x12px text-height resize handle (only when content has > 2 lines, CARD-004).
+        if has_content && layout.total_lines > layout.default_lines && (card_hovered || is_resizing) {
+            v.col("resize-pos", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                align: .End,
+                justify: .End,
+            }.with_pad(ui.Insets { top: 0.0, right: 8.0, bottom: 1.0, left: 0.0 })) { mut v =>
+                let rh_st = v.style(ui.Style {
+                    bg: .Some(rgba_color(0xFFFFFFu32, 0.0)),
+                    hover_bg: .Some(rgba_color(0xFFFFFFu32, 0.55)),
+                    radius: 6.0,
+                })
+                let cur_h = layout.visible_text_h
+                let min_h = layout.default_text_h
+                let max_h = layout.max_text_h
+                v.row("resize-handle", ui.Box { w: ui_fixed(24.0), h: ui_fixed(12.0), align: .Center, justify: .Center, style: rh_st }) { mut v =>
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { .. } => ui.Reply.Take
+                            _ => ui.Reply.Pass
+                        }
+                    }
+                    v.on_drag { ev =>
+                        match ev.kind {
+                            .Start => .Some(.StartCardResize { note_id: note_id.clone(), start_h: cur_h })
+                            .Move => .Some(.UpdateCardResize { delta_y: ev.y - ev.start_y, min_h, max_h })
+                            .End => .Some(.FinishCardResize { now_ms })
+                            .Cancel => .Some(.CancelCardResize)
+                        }
+                    }
+                    icon_view(mut v, "ic", .ResizeHandle, 11.0, rgba_color(0x1F2937u32, 0.58))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_card_action_dock(
+    mut v: ui.View<Msg>,
+    note: Note,
+    open: bool,
+    now_ms: i64,
+) {
+    let nid = note.id.clone()
+    let arrow_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, if open { 0.82 } else { 0.52 })),
+        hover_bg: .Some(rgba_color(0xFFFFFFu32, 0.85)),
+        radius: 10.0,
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.88)),
+        border: .Some(rgba_color(0x3C3C43u32, 0.1)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(4.0),
+        fade_enter: true,
+        fade_exit: true,
+    })
+    let abtn_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.34)),
+        hover_bg: .Some(rgba_color(0xFFFFFFu32, 0.78)),
+        pressed_bg: .Some(rgba_color(0xE8EAEEu32, 0.92)),
+        border: .Some(rgba_color(0x3C3C43u32, 0.08)),
+        border_w: 1.0,
+        radius: 8.0,
+    })
+
+    v.row("action-dock", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 2.0,
+        align: .Center,
+        justify: .End,
+    }.with_pad(ui.Insets { top: 0.0, right: 2.0, bottom: 0.0, left: 0.0 })) { mut v =>
+        if open {
+            // 5 buttons in canonical order: Pin/Unpin, Edit, Color, Copy, Delete (24x24, 5px gap, 4px pad, 12px radius).
+            v.row("actions-bar", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: bar_st }) { mut v =>
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => ui.Reply.Send(.CancelCloseActionBar)
+                        .Leave => ui.Reply.Send(.ScheduleCloseActionBar { note_id: nid.clone(), now_ms })
+                        .Down { .. } => ui.Reply.Pass
+                        _ => ui.Reply.Pass
+                    }
+                }
+                v.row("act-pin", ui.Box { w: ui_fixed(24.0), h: ui_fixed(24.0), align: .Center, justify: .Center, style: abtn_st }) { mut v =>
+                    v.on_click(.TogglePinNote { note_id: nid.clone() })
+                    let p_ink = if note.pinned { rgb_color(COLOR_ACCENT) } else { rgba_color(COLOR_TEXT_TITLE, 0.82) }
+                    icon_view(mut v, "ic", if note.pinned { .PinOff } else { .Pin }, 13.0, p_ink)
+                }
+                v.row("act-edit", ui.Box { w: ui_fixed(24.0), h: ui_fixed(24.0), align: .Center, justify: .Center, style: abtn_st }) { mut v =>
+                    v.on_click(.OpenEditNote { note_id: nid.clone() })
+                    icon_view(mut v, "ic", .Edit, 13.0, rgba_color(COLOR_TEXT_TITLE, 0.82))
+                }
+                v.row("act-color", ui.Box { w: ui_fixed(24.0), h: ui_fixed(24.0), align: .Center, justify: .Center, style: abtn_st }) { mut v =>
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Left, .. } => ui.Reply.Send(.OpenColorPopover {
+                                note_id: nid.clone(),
+                                x: ev.rect.x,
+                                y: ev.rect.y + ev.rect.h + 4.0,
+                            })
+                            _ => ui.Reply.Pass
+                        }
+                    }
+                    icon_view(mut v, "ic", .Palette, 13.0, rgba_color(COLOR_TEXT_TITLE, 0.82))
+                }
+                v.row("act-copy", ui.Box { w: ui_fixed(24.0), h: ui_fixed(24.0), align: .Center, justify: .Center, style: abtn_st }) { mut v =>
+                    v.on_click(.CopyNote { note_id: nid.clone(), from_body: false, now_ms })
+                    icon_view(mut v, "ic", .Copy, 13.0, rgba_color(COLOR_TEXT_TITLE, 0.82))
+                }
+                v.row("act-delete", ui.Box { w: ui_fixed(24.0), h: ui_fixed(24.0), align: .Center, justify: .Center, style: abtn_st }) { mut v =>
+                    v.on_click(.DeleteNote { note_id: nid.clone() })
+                    icon_view(mut v, "ic", .Trash, 13.0, rgb_color(COLOR_DANGER))
+                }
+            }
+        }
+        // Rightmost 20px circular left-arrow trigger (always stays at rightmost edge!).
+        v.row("arrow-trigger", ui.Box { w: ui_fixed(20.0), h: ui_fixed(20.0), align: .Center, justify: .Center, style: arrow_st }) { mut v =>
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Move => ui.Reply.Send(.OpenActionBar { note_id: nid.clone() })
+                    .Down { button: .Left, .. } => ui.Reply.Send(.OpenActionBar { note_id: nid.clone() })
+                    _ => ui.Reply.Pass
+                }
+            }
+            let a_ink = if open { rgb_color(COLOR_ACCENT) } else { rgba_color(COLOR_TEXT_TITLE, 0.6) }
+            icon_view(mut v, "ic", .ChevronLeft, 12.0, a_ink)
+        }
+    }
+}
+
+priv fn draw_color_popover(s: AppState, mut v: ui.View<Msg>, vp_w: f32, vp_h: f32) {
+    let nid = s.color_popover_note_id.clone()
+    let current_color = match s.find_note_clone(nid) {
+        .Some(n) => n.color
+        .None => DEFAULT_NOTE_COLOR
+    }
+    let pop_w = 109.0f32 // 4*20 + 3*5 + 2*6 + 2
+    let pop_h = 84.0f32  // 3*20 + 2*5 + 2*6 + 2
+    let pos = clamp_context_menu_position(s.color_popover_x - 42.0, s.color_popover_y, pop_w, pop_h, vp_w, vp_h, MENU_VIEWPORT_MARGIN)
+
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let pop_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.95)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.all(6.0),
+        fade_enter: true,
+        fade_exit: true,
+    })
+    let colors = note_colors()
+
+    v.stack("color-popover-layer", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseColorPopover)
+        v.rect("color-outside", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseColorPopover)
+
+        v.col("color-pos", ui.Box { w: .Fill, h: .Fill }.with_pad(ui.Insets { top: pos.y, right: 0.0, bottom: 0.0, left: pos.x })) { mut v =>
+            v.col("color-grid", ui.Box { w: ui_fixed(pop_w), h: .Hug, gap: 5.0, style: pop_st }) { mut v =>
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { .. } => ui.Reply.Take
+                        _ => ui.Reply.Pass
+                    }
+                }
+                for r in 0u64..3u64 {
+                    v.row("crow-$r", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                        for c_ix in 0u64..4u64 {
+                            let ci = r * 4u64 + c_ix
+                            let hex_str = colors[ci]
+                            let selected = ascii_lower_str(hex_str) == ascii_lower_str(current_color)
+                            let sw_st = v.style(ui.Style {
+                                bg: .Some(rgb_color(parse_hex_color(hex_str, 0xFFF9DBu32))),
+                                border: .Some(if selected { rgb_color(COLOR_TEXT_PRIMARY) } else { rgba_color(0x1D2735u32, 0.18) }),
+                                border_w: if selected { 1.5 } else { 1.0 },
+                                radius: 10.0,
+                            })
+                            v.row("sw-$ci", ui.Box { w: ui_fixed(20.0), h: ui_fixed(20.0), align: .Center, justify: .Center, style: sw_st }) { mut v =>
+                                v.on_click(.SetNoteColor { note_id: nid.clone(), color: hex_str.clone() })
+                                if selected {
+                                    icon_view(mut v, "chk", .Check, 11.0, rgb_color(0x1D2735u32))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_card_context_menu(s: AppState, mut v: ui.View<Msg>, tr: Strings) {
+    let nid = s.card_menu.note_id.clone()
+    let .Some(note) = s.find_note_clone(nid) else { return }
+
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let menu_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.96)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.all(4.0),
+        fade_enter: true,
+        fade_exit: true,
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.0)),
+        hover_bg: .Some(rgba_color(0x007AFFu32, 0.12)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+
+    v.stack("card-menu-layer", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseCardMenu)
+        v.rect("menu-outside", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseCardMenu)
+
+        v.col("menu-pos", ui.Box { w: .Fill, h: .Fill }.with_pad(ui.Insets {
+            top: s.card_menu.y,
+            right: 0.0,
+            bottom: 0.0,
+            left: s.card_menu.x,
+        })) { mut v =>
+            v.col("menu-box", ui.Box { w: ui_fixed(148.0), h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+                let lbl_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.5, false) })
+                let del_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_DANGER)), font: ui_font(12.5, false) })
+                // Canonical order: Copy, Edit, Pin/Unpin, Delete (FEATURES.md §5.4).
+                v.row("m-copy", ui.Box { w: .Fill, h: ui_fixed(30.0), gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.CopyNote { note_id: nid.clone(), from_body: false, now_ms: 0i64 })
+                    icon_view(mut v, "ic", .Copy, 13.0, rgb_color(COLOR_TEXT_PRIMARY))
+                    v.text("t", tr.copy, lbl_st)
+                }
+                v.row("m-edit", ui.Box { w: .Fill, h: ui_fixed(30.0), gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenEditNote { note_id: nid.clone() })
+                    icon_view(mut v, "ic", .Edit, 13.0, rgb_color(COLOR_TEXT_PRIMARY))
+                    v.text("t", tr.edit, lbl_st)
+                }
+                v.row("m-pin", ui.Box { w: .Fill, h: ui_fixed(30.0), gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.TogglePinNote { note_id: nid.clone() })
+                    icon_view(mut v, "ic", if note.pinned { .PinOff } else { .Pin }, 13.0, rgb_color(COLOR_TEXT_PRIMARY))
+                    v.text("t", if note.pinned { tr.unpin } else { tr.pin }, lbl_st)
+                }
+                v.row("m-delete", ui.Box { w: .Fill, h: ui_fixed(30.0), gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.DeleteNote { note_id: nid.clone() })
+                    icon_view(mut v, "ic", .Trash, 13.0, rgb_color(COLOR_DANGER))
+                    v.text("t", tr.delete, del_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_bottom_status_bar(s: AppState, mut v: ui.View<Msg>, now_ms: i64) {
+    // Centered note count 7px from bottom (12px) (FEATURES.md §4).
+    let pass_st = v.style(ui.Style { blocks_input: false })
+    v.col("status-count-pos", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .End,
+        style: pass_st,
+    }.with_pad(ui.Insets { top: 0.0, right: 0.0, bottom: 7.0, left: 0.0 })) { mut v =>
+        let cnt_st = v.style(ui.Style {
+            color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.72)),
+            font: ui_font(12.0, false),
+        })
+        v.text("status-summary", status_summary(s.settings.language, s.notes.len()), cnt_st)
+    }
+
+    // Bottom-right 28x28px Q floating dock button (right 14px, bottom 22px, internal Q 18px).
+    v.col("dock-btn-pos", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .End,
+        justify: .End,
+        style: pass_st,
+    }.with_pad(ui.Insets { top: 0.0, right: 14.0, bottom: 22.0, left: 0.0 })) { mut v =>
+        let q_btn_st = v.style(ui.Style {
+            bg: .Some(rgba_color(0xFFFFFFu32, 0.36)),
+            hover_bg: .Some(rgba_color(0xFFFFFFu32, 0.62)),
+            pressed_bg: .Some(rgba_color(0xFFFFFFu32, 0.78)),
+            border: .Some(rgba_color(0xFFFFFFu32, 0.56)),
+            border_w: 1.0,
+            radius: 14.0,
+        })
+        v.row("dock-btn", ui.Box { w: ui_fixed(28.0), h: ui_fixed(28.0), align: .Center, justify: .Center, style: q_btn_st }) { mut v =>
+            v.on_click(.CollapseToDock { use_anchor: true, now_ms })
+            q_mark_view(mut v, "q-ic", 18.0)
+        }
+    }
+}
+
+pub fn draw_window_resize_corner(s: AppState, mut v: ui.View<Msg>, target: WindowTarget, now_ms: i64) {
+    let pass_st = v.style(ui.Style { blocks_input: false })
+    v.col("win-resize-corner-pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: pass_st }) { mut v =>
+        let cur_w = if target == .Main { s.main_w } else { s.editor.w }
+        let cur_h = if target == .Main { s.main_h } else { s.editor.h }
+        v.rect("win-resize-grip", ui.Box { w: ui_fixed(12.0), h: ui_fixed(12.0) })
+        v.on_drag { ev =>
+            if ev.kind == .Move {
+                .Some(.ResizeWindow {
+                    target,
+                    w: cur_w + ev.dx,
+                    h: cur_h + ev.dy,
+                    now_ms,
+                })
+            } else {
+                .None
+            }
+        }
+    }
+}

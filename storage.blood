@@ -1,0 +1,935 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood SQLite 3 storage (via `bsqlite`) & Legacy DB Migration
+// Strictly implements FEATURES.md §14 and TEST_CASES.md §18 (DB-001..012).
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum StorageError {
+    Db { message: str }
+    Io { message: str }
+    Fault { stage: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DbFaultStage {
+    None
+    Open
+    LoadNotes
+    LoadSettings
+    SaveSettings
+    SaveNoteBody
+    SaveNoteAfterDeleteAttachments
+    SaveNoteSecondAttachment
+    DeleteNoteAfterAttachments
+    DeleteAllAfterAttachments
+    ReorderSecondNote
+    ReplaceSecondNote
+    Commit
+    Flush
+    SavePendingDraft
+    ClearPendingDraft
+    LegacyCopy
+}
+
+pub struct Storage {
+    pub db_path: str
+    pub default_lang: Language = .En
+    pub fault: DbFaultStage = .None
+    pub persistent_fault: bool = false
+    pub write_count: u64 = 0u64
+}
+
+pub fn Storage.new(db_path: str, default_lang: Language) -> Storage {
+    Storage {
+        db_path: db_path.clone(),
+        default_lang,
+        fault: .None,
+        persistent_fault: false,
+        write_count: 0u64,
+    }
+}
+
+pub fn Storage.inject_once(mut s: Storage, stage: DbFaultStage) {
+    s.fault = stage
+    s.persistent_fault = false
+}
+
+pub fn Storage.inject_persistent(mut s: Storage, stage: DbFaultStage) {
+    s.fault = stage
+    s.persistent_fault = true
+}
+
+pub fn Storage.clear_fault(mut s: Storage) {
+    s.fault = .None
+    s.persistent_fault = false
+}
+
+priv fn check_fault(mut s: Storage, stage: DbFaultStage) fails { StorageError } {
+    if s.fault == stage && stage != .None {
+        if !s.persistent_fault {
+            s.fault = .None
+        }
+        fail StorageError.Fault { stage: "$stage" }
+    }
+}
+
+// ============================================================================
+// Data path resolution & Legacy DB migration (DB-001..005)
+// ============================================================================
+
+pub fn resolve_home_dir() -> str needs { std.sys.Env } fails { StorageError } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var_non_empty("USERPROFILE") is .Some(p) {
+            return p
+        }
+        let drive = std.sys.Env.var_non_empty("HOMEDRIVE")
+        let hpath = std.sys.Env.var_non_empty("HOMEPATH")
+        if drive is .Some(d) && hpath is .Some(hp) {
+            return "$d$hp"
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        return h
+    }
+    fail StorageError.Io { message: "Unable to resolve user home directory" }
+}
+
+pub fn resolve_data_dir() -> str needs { std.sys.Env } fails { StorageError } {
+    // Allow isolated test directories without touching the user's real DB.
+    if std.sys.Env.var_non_empty("Q_NOTE_DATA_DIR") is .Some(override_dir) {
+        return override_dir
+    }
+    let home = resolve_home_dir()?
+    std.path.join(home, DATA_DIR_NAME)
+}
+
+pub fn resolve_database_path() -> str needs { std.sys.Env } fails { StorageError } {
+    let dir = resolve_data_dir()?
+    std.path.join(dir, DATABASE_FILE_NAME)
+}
+
+pub fn legacy_database_candidates() -> Vec<str> needs { std.sys.Env } {
+    let dirs = Vec.new<str>()
+    if std.os.target() is .Windows {
+        if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
+            dirs.push(std.path.join(appdata, APP_ID))
+            dirs.push(std.path.join(appdata, APP_NAME))
+        }
+    } else if std.os.target() is .MacOs {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if !home.is_empty() {
+            let support = std.path.join(std.path.join(home, "Library"), "Application Support")
+            dirs.push(std.path.join(support, APP_ID))
+            dirs.push(std.path.join(support, APP_NAME))
+        }
+    } else {
+        let cfg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? {
+            let home = std.sys.Env.var_non_empty("HOME") ?? ""
+            if home.is_empty() { "" } else { std.path.join(home, ".config") }
+        }
+        if !cfg.is_empty() {
+            dirs.push(std.path.join(cfg, APP_ID))
+            dirs.push(std.path.join(cfg, APP_BIN))
+            dirs.push(std.path.join(cfg, APP_NAME))
+        }
+    }
+    let out = Vec.with_capacity<str>(dirs.len())
+    for d in dirs {
+        out.push(std.path.join(d, DATABASE_FILE_NAME))
+    }
+    out
+}
+
+// Copies the first existing legacy database to `dest` BEFORE opening/creating `dest`.
+// - Never overwrites `dest` if it already exists (even if empty) (DB-003).
+// - Preserves uncommitted-checkpoint WAL data when `<src>-wal` exists (DB-004).
+// - Leaves source untouched & readable; cleans up temp file on copy failure (DB-005).
+pub fn migrate_legacy_database_before_open(
+    dest: str,
+    candidates: Vec<str>,
+    inject_copy_fail: bool,
+) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let dest_exists = std.sys.Fs.exists(dest) catch {
+        std.sys.IoError { kind, path } => fail StorageError.Io { message: "$path: ${kind.message()}" }
+    }
+    if dest_exists {
+        return false
+    }
+
+    for src in candidates {
+        if src == dest { continue }
+        let src_exists = std.sys.Fs.exists(src) ?? false
+        if !src_exists { continue }
+
+        if inject_copy_fail {
+            fail StorageError.Fault { stage: "LegacyCopy" }
+        }
+
+        let parent_dir = std.path.parent(dest) ?? ""
+        if !parent_dir.is_empty() {
+            std.sys.Fs.make_dir_all(parent_dir) catch {
+                std.sys.IoError { kind, path } => fail StorageError.Io { message: "$path: ${kind.message()}" }
+            }
+        }
+
+        let tmp = "${dest}.migrate.tmp"
+        if std.sys.Fs.exists(tmp) ?? false {
+            let _ = try_remove_file(tmp)
+        }
+
+        let wal_path = "${src}-wal"
+        let has_wal = std.sys.Fs.exists(wal_path) ?? false
+        if has_wal {
+            // Read source through bsqlite reader (replays main + active WAL frames without touching source)
+            // and materialize a clean self-contained SQLite DB at `tmp`, then atomically rename to `dest`.
+            let migrated = try {
+                materialize_sqlite_snapshot(src, tmp)?
+                true
+            } catch {
+                err => {
+                    let _ = try_remove_file(tmp)
+                    fail err
+                }
+            }
+            if migrated {
+                std.sys.Fs.rename(tmp, dest) catch {
+                    std.sys.IoError { kind, path } => {
+                        let _ = try_remove_file(tmp)
+                        fail StorageError.Io { message: "$path: ${kind.message()}" }
+                    }
+                }
+                return true
+            }
+        } else {
+            let bytes = std.sys.Fs.read(src) catch {
+                std.sys.IoError { kind, path } => fail StorageError.Io { message: "$path: ${kind.message()}" }
+            }
+            std.sys.Fs.write(tmp, bytes) catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = try_remove_file(tmp)
+                    fail StorageError.Io { message: "$path: ${kind.message()}" }
+                }
+            }
+            std.sys.Fs.rename(tmp, dest) catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = try_remove_file(tmp)
+                    fail StorageError.Io { message: "$path: ${kind.message()}" }
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    r.is_ok()
+}
+
+// Reads all notes, attachments, and settings from a (possibly WAL-active, v1/v2/v3) SQLite source
+// using a read-only bsqlite connection and writes a clean v3 SQLite file to `dest_tmp`.
+priv fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        let r: Result<bsqlite.Outcome, bsqlite.Error> = try db.exec("ROLLBACK")
+        let _ = r.is_ok()
+    }
+}
+
+priv fn materialize_sqlite_snapshot(src: str, dest_tmp: str)
+    needs { std.sys.Fs } fails { StorageError } {
+    let reader = bsqlite.Database.open(src) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    defer bsqlite.Database.close(move reader)
+
+    let has_notes = table_exists(mut reader, "notes")?
+    let has_attachments = table_exists(mut reader, "attachments")?
+    let has_settings = table_exists(mut reader, "settings")?
+
+    let notes = if has_notes { read_notes_raw(mut reader)? } else { Vec.new<Note>() }
+    let atts = if has_attachments { read_attachments_raw(mut reader)? } else { Vec.new<(str, NoteAttachment)>() }
+    let settings_kv = if has_settings { read_all_settings_raw(mut reader)? } else { Vec.new<(str, str)>() }
+
+    let writer = open_and_init_writer(dest_tmp)?
+    defer bsqlite.Database.close(move writer)
+
+    let res: Result<(), StorageError> = try {
+        let _ = writer.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        for n in notes {
+            insert_note_row(mut writer, n)?
+        }
+        for (note_id, att) in atts {
+            insert_attachment_row(mut writer, note_id, att)?
+        }
+        for (k, v) in settings_kv {
+            upsert_setting_row(mut writer, k, v)?
+        }
+        let _ = writer.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut writer)
+        fail e
+    }
+}
+
+// ============================================================================
+// Typed bsqlite cell helpers (explicit column-name mapping per DB-007)
+// ============================================================================
+
+priv fn val_to_str(v: bsqlite.OwnedVal) -> Option<str> {
+    match v {
+        .Text(bytes) => {
+            let s = std.text.from_utf8(bytes) ?? return .None
+            .Some(s)
+        }
+        .Int(n) => .Some("$n")
+        .Real(f) => .Some("$f")
+        .Blob(bytes) => {
+            let s = std.text.from_utf8(bytes) ?? return .None
+            .Some(s)
+        }
+        .Null => .None
+    }
+}
+
+priv fn val_to_i64(v: bsqlite.OwnedVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Real(f) => if std.f64.is_finite(f) { .Some(f.round().to_i64()) } else { .None }
+        .Text(bytes) => {
+            let s = std.text.from_utf8(bytes) ?? return .None
+            let p: Option<i64> = try std.num.parse_i64(s.trim())
+            p
+        }
+        _ => .None
+    }
+}
+
+priv fn text_param(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn opt_text_param(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(s) => text_param(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn opt_i64_param(opt: Option<i64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(n) => bsqlite.OwnedVal.Int(n)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool
+    needs { std.sys.Fs } fails { StorageError } {
+    let params: Vec<bsqlite.OwnedVal> = [text_param(name)]
+    let rs = db.query_params(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        params.view_of(),
+    ) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    !rs.is_empty()
+}
+
+priv fn table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool
+    needs { std.sys.Fs } fails { StorageError } {
+    let rs = db.query("PRAGMA table_info($table)") catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    for row in rs.rows {
+        if row.vals.len() > 1u64 {
+            if val_to_str(row.vals[1u64]) is .Some(name) && name == col {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Schema creation & v1 -> v2 -> v3 non-destructive upgrade (DB-006)
+// ============================================================================
+
+priv fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StorageError } {
+    let _ = db.exec("PRAGMA foreign_keys = ON;") catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS notes (
+            id TEXT PRIMARY KEY NOT NULL,
+            content TEXT NOT NULL,
+            color TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            text_height INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS attachments (
+            id TEXT PRIMARY KEY NOT NULL,
+            note_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            value TEXT NOT NULL,
+            name TEXT,
+            created_at INTEGER NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'image',
+            FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY NOT NULL,
+            value TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_attachments_note
+            ON attachments (note_id, created_at ASC);",
+    ) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+
+    // Upgrade historical v1 schema: add `attachments.kind` defaulting to 'image'.
+    if !table_has_column(mut db, "attachments", "kind")? {
+        let _ = db.exec("ALTER TABLE attachments ADD COLUMN kind TEXT NOT NULL DEFAULT 'image';") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+
+    // Upgrade historical v1 schema: add `notes.text_height` if missing.
+    if !table_has_column(mut db, "notes", "text_height")? {
+        let _ = db.exec("ALTER TABLE notes ADD COLUMN text_height INTEGER;") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+
+    // Upgrade historical v1/v2 schema: add `notes.sort_order`, populate `-updated_at`, refresh index.
+    if !table_has_column(mut db, "notes", "sort_order")? {
+        let _ = db.exec(
+            "ALTER TABLE notes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+             UPDATE notes SET sort_order = -updated_at;
+             DROP INDEX IF EXISTS idx_notes_sort;",
+        ) catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+
+    let _ = db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_notes_sort
+            ON notes (pinned DESC, sort_order ASC, updated_at DESC);",
+    ) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+}
+
+priv fn open_and_init_writer(path: str) -> bsqlite.Database
+    needs { std.sys.Fs } fails { StorageError } {
+    let parent_dir = std.path.parent(path) ?? ""
+    if !parent_dir.is_empty() {
+        std.sys.Fs.make_dir_all(parent_dir) catch {
+            std.sys.IoError { kind, path: p } => fail StorageError.Io { message: "$p: ${kind.message()}" }
+        }
+    }
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    let init_res: Result<(), StorageError> = try { ensure_schema(mut db)? }
+    if init_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn read_notes_raw(mut db: bsqlite.Database) -> Vec<Note>
+    needs { std.sys.Fs } fails { StorageError } {
+    let has_sort = table_has_column(mut db, "notes", "sort_order")?
+    let has_th = table_has_column(mut db, "notes", "text_height")?
+    let th_expr = if has_th { "text_height" } else { "NULL" }
+    let sql = if has_sort {
+        "SELECT id, content, color, pinned, $th_expr, created_at, updated_at, sort_order FROM notes ORDER BY pinned DESC, sort_order ASC, updated_at DESC"
+    } else {
+        "SELECT id, content, color, pinned, $th_expr, created_at, updated_at, -updated_at FROM notes ORDER BY pinned DESC, updated_at DESC"
+    }
+    let rs = db.query(sql) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    let out = Vec.with_capacity<Note>(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 8u64 { continue }
+        let id = val_to_str(row.vals[0u64]) ?? continue
+        let content = val_to_str(row.vals[1u64]) ?? ""
+        let color = val_to_str(row.vals[2u64]) ?? DEFAULT_NOTE_COLOR
+        let pinned = (val_to_i64(row.vals[3u64]) ?? 0i64) == 1i64
+        let text_height = val_to_i64(row.vals[4u64])
+        let created_at = val_to_i64(row.vals[5u64]) ?? 0i64
+        let updated_at = val_to_i64(row.vals[6u64]) ?? created_at
+        let sort_order = val_to_i64(row.vals[7u64]) ?? -updated_at
+        out.push(Note {
+            id: move id,
+            content: move content,
+            color: move color,
+            pinned,
+            sort_order,
+            text_height,
+            attachments: [],
+            created_at,
+            updated_at,
+        })
+    }
+    out
+}
+
+priv fn read_attachments_raw(mut db: bsqlite.Database) -> Vec<(str, NoteAttachment)>
+    needs { std.sys.Fs } fails { StorageError } {
+    let has_kind = table_has_column(mut db, "attachments", "kind")?
+    let sql = if has_kind {
+        "SELECT id, note_id, source, value, name, created_at, kind
+         FROM attachments
+         ORDER BY created_at ASC"
+    } else {
+        "SELECT id, note_id, source, value, name, created_at, 'image'
+         FROM attachments
+         ORDER BY created_at ASC"
+    }
+    let rs = db.query(sql) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    let out = Vec.with_capacity<(str, NoteAttachment)>(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 7u64 { continue }
+        let id = val_to_str(row.vals[0u64]) ?? continue
+        let note_id = val_to_str(row.vals[1u64]) ?? continue
+        let src_s = val_to_str(row.vals[2u64]) ?? "url"
+        let source = AttachmentSource.parse_strict(src_s) ?? AttachmentSource.Url
+        let value = val_to_str(row.vals[3u64]) ?? ""
+        let name = val_to_str(row.vals[4u64])
+        let created_at = val_to_i64(row.vals[5u64]) ?? 0i64
+        let kind = match val_to_str(row.vals[6u64]) {
+            .Some(ks) => AttachmentKind.parse_strict(ks) ?? infer_attachment_kind(source, value)
+            .None => infer_attachment_kind(source, value)
+        }
+        out.push((move note_id, NoteAttachment {
+            id: move id,
+            kind,
+            source,
+            value: move value,
+            name: move name,
+            created_at,
+        }))
+    }
+    out
+}
+
+priv fn read_all_settings_raw(mut db: bsqlite.Database) -> Vec<(str, str)>
+    needs { std.sys.Fs } fails { StorageError } {
+    let rs = db.query("SELECT key, value FROM settings") catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    let out = Vec.with_capacity<(str, str)>(rs.rows.len())
+    for row in rs.rows {
+        if row.vals.len() < 2u64 { continue }
+        let k = val_to_str(row.vals[0u64]) ?? continue
+        let v = val_to_str(row.vals[1u64]) ?? ""
+        out.push((move k, move v))
+    }
+    out
+}
+
+priv fn read_setting_value(mut db: bsqlite.Database, key: str) -> Option<str>
+    needs { std.sys.Fs } fails { StorageError } {
+    let params: Vec<bsqlite.OwnedVal> = [text_param(key)]
+    let rs = db.query_params("SELECT value FROM settings WHERE key = ? LIMIT 1", params.view_of()) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+    if rs.rows.is_empty() || rs.rows[0u64].vals.is_empty() {
+        return .None
+    }
+    val_to_str(rs.rows[0u64].vals[0u64])
+}
+
+priv fn insert_note_row(mut db: bsqlite.Database, note: Note)
+    needs { std.sys.Fs } fails { StorageError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_param(note.id),
+        text_param(note.content),
+        text_param(note.color),
+        bsqlite.OwnedVal.Int(if note.pinned { 1i64 } else { 0i64 }),
+        bsqlite.OwnedVal.Int(note.sort_order),
+        opt_i64_param(note.text_height),
+        bsqlite.OwnedVal.Int(note.created_at),
+        bsqlite.OwnedVal.Int(note.updated_at),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO notes (id, content, color, pinned, sort_order, text_height, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+            content = excluded.content,
+            color = excluded.color,
+            pinned = excluded.pinned,
+            sort_order = excluded.sort_order,
+            text_height = excluded.text_height,
+            updated_at = excluded.updated_at",
+        params.view_of(),
+    ) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+}
+
+priv fn insert_attachment_row(mut db: bsqlite.Database, note_id: str, att: NoteAttachment)
+    needs { std.sys.Fs } fails { StorageError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_param(att.id),
+        text_param(note_id),
+        text_param(att.kind.as_str()),
+        text_param(att.source.as_str()),
+        text_param(att.value),
+        opt_text_param(att.name),
+        bsqlite.OwnedVal.Int(att.created_at),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO attachments (id, note_id, kind, source, value, name, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+}
+
+priv fn upsert_setting_row(mut db: bsqlite.Database, key: str, value: str)
+    needs { std.sys.Fs } fails { StorageError } {
+    let params: Vec<bsqlite.OwnedVal> = [text_param(key), text_param(value)]
+    let _ = db.exec_params(
+        "INSERT INTO settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params.view_of(),
+    ) catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+}
+
+// ============================================================================
+// Public transactional Storage operations (DB-006..012)
+// ============================================================================
+
+pub fn Storage.load_app_data(mut s: Storage) -> AppData
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+
+    check_fault(mut s, .LoadNotes)?
+    let notes = read_notes_raw(mut db)?
+    let atts = read_attachments_raw(mut db)?
+
+    let index_by_id = Map.new<str, u64>()
+    for i in 0u64..notes.len() {
+        index_by_id.insert(notes[i].id.clone(), i)
+    }
+    for (note_id, att) in move atts {
+        if index_by_id.lookup(note_id) is .Some(idx) {
+            notes[idx].attachments.push(move att)
+        }
+    }
+
+    check_fault(mut s, .LoadSettings)?
+    let settings = match read_setting_value(mut db, SETTINGS_KEY_APP)? {
+        .Some(raw) => parse_stored_settings(raw, s.default_lang)
+        .None => default_settings(s.default_lang)
+    }
+
+    AppData {
+        notes: sort_notes(notes),
+        settings,
+    }
+}
+
+pub fn Storage.load_persisted_settings(mut s: Storage) -> AppSettings
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+    check_fault(mut s, .LoadSettings)?
+    match read_setting_value(mut db, SETTINGS_KEY_APP)? {
+        .Some(raw) => parse_stored_settings(raw, s.default_lang)
+        .None => default_settings(s.default_lang)
+    }
+}
+
+pub fn Storage.save_settings(mut s: Storage, settings: AppSettings)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    check_fault(mut s, .SaveSettings)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+    let encoded = encode_settings_json(settings)
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        upsert_setting_row(mut db, SETTINGS_KEY_APP, encoded)?
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+    s.write_count += 1u64
+}
+
+pub fn Storage.save_note(mut s: Storage, note: Note)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        check_fault(mut s, .SaveNoteBody)?
+        insert_note_row(mut db, note)?
+
+        let del_params: Vec<bsqlite.OwnedVal> = [text_param(note.id)]
+        let _ = db.exec_params("DELETE FROM attachments WHERE note_id = ?", del_params.view_of()) catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        check_fault(mut s, .SaveNoteAfterDeleteAttachments)?
+
+        for i in 0u64..note.attachments.len() {
+            if i == 1u64 {
+                check_fault(mut s, .SaveNoteSecondAttachment)?
+            }
+            insert_attachment_row(mut db, note.id, note.attachments[i])?
+        }
+
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+    s.write_count += 1u64
+}
+
+pub fn Storage.save_notes_order(mut s: Storage, notes: Vec<Note>)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        for i in 0u64..notes.len() {
+            if i == 1u64 {
+                check_fault(mut s, .ReorderSecondNote)?
+            }
+            let n = notes[i]
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(if n.pinned { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.Int(n.sort_order),
+                text_param(n.id),
+            ]
+            let _ = db.exec_params(
+                "UPDATE notes SET pinned = ?, sort_order = ? WHERE id = ?",
+                params.view_of(),
+            ) catch {
+                e => fail StorageError.Db { message: bsqlite.error_text(e) }
+            }
+        }
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+    s.write_count += 1u64
+}
+
+pub fn Storage.delete_note(mut s: Storage, note_id: str)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        let params: Vec<bsqlite.OwnedVal> = [text_param(note_id)]
+        let _ = db.exec_params("DELETE FROM attachments WHERE note_id = ?", params.view_of()) catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        check_fault(mut s, .DeleteNoteAfterAttachments)?
+        let _ = db.exec_params("DELETE FROM notes WHERE id = ?", params.view_of()) catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+    s.write_count += 1u64
+}
+
+pub fn Storage.delete_all_notes(mut s: Storage)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        let _ = db.exec("DELETE FROM attachments") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        check_fault(mut s, .DeleteAllAfterAttachments)?
+        let _ = db.exec("DELETE FROM notes") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+    s.write_count += 1u64
+}
+
+pub fn Storage.replace_app_data(mut s: Storage, data: AppData)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        let _ = db.exec("DELETE FROM attachments") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        let _ = db.exec("DELETE FROM notes") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        for i in 0u64..data.notes.len() {
+            if i == 1u64 {
+                check_fault(mut s, .ReplaceSecondNote)?
+            }
+            let n = data.notes[i]
+            insert_note_row(mut db, n)?
+            for att in n.attachments {
+                insert_attachment_row(mut db, n.id, att)?
+            }
+        }
+        upsert_setting_row(mut db, SETTINGS_KEY_APP, encode_settings_json(data.settings))?
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+    s.write_count += 1u64
+}
+
+pub fn Storage.load_pending_update_draft(mut s: Storage) -> Option<PendingUpdateDraft>
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+    match read_setting_value(mut db, SETTINGS_KEY_PENDING_DRAFT)? {
+        .Some(raw) => parse_pending_update_draft(raw)
+        .None => .None
+    }
+}
+
+pub fn Storage.save_pending_update_draft(mut s: Storage, draft: PendingUpdateDraft)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    check_fault(mut s, .SavePendingDraft)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+    let encoded = encode_pending_update_draft_json(draft)
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        upsert_setting_row(mut db, SETTINGS_KEY_PENDING_DRAFT, encoded)?
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+    s.write_count += 1u64
+}
+
+pub fn Storage.clear_pending_update_draft(mut s: Storage)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Open)?
+    check_fault(mut s, .ClearPendingDraft)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [text_param(SETTINGS_KEY_PENDING_DRAFT)]
+    let res: Result<(), StorageError> = try {
+        let _ = db.exec("BEGIN IMMEDIATE") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        let _ = db.exec_params("DELETE FROM settings WHERE key = ?", params.view_of()) catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+        check_fault(mut s, .Commit)?
+        let _ = db.exec("COMMIT") catch {
+            e => fail StorageError.Db { message: bsqlite.error_text(e) }
+        }
+    }
+    if res is .Err(e) {
+        rollback_quiet(mut db)
+        fail e
+    }
+}
+
+pub fn Storage.flush_database(mut s: Storage)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_fault(mut s, .Flush)?
+    check_fault(mut s, .Open)?
+    let db = open_and_init_writer(s.db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE);") catch {
+        e => fail StorageError.Db { message: bsqlite.error_text(e) }
+    }
+}

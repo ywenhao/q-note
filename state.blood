@@ -1,0 +1,1941 @@
+namespace q_note
+
+// ============================================================================
+// Unified Application State, Messages, and Full Action Controller
+// Covers Main Window, Independent Editor Window, 30px Floating Q Ball,
+// Image Preview, Settings, Import/Export, Updater, and Tray.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WindowTarget {
+    Main
+    Editor
+    Dock
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActiveModal {
+    None
+    Settings
+    ConfirmDeleteAll
+    UpdateConfirm
+    UpdateProgress
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewHost {
+    Main
+    Editor
+}
+
+pub struct PreviewState {
+    pub open: bool = false
+    pub host: PreviewHost = .Main
+    pub images: Vec<NoteAttachment> = []
+    pub index: u64 = 0u64
+    pub zoom_pct: i64 = 100i64
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub dragging: bool = false
+    pub drag_start_x: f32 = 0.0
+    pub drag_start_y: f32 = 0.0
+    pub pan_start_x: f32 = 0.0
+    pub pan_start_y: f32 = 0.0
+    pub req_gen: u64 = 0u64
+}
+
+pub fn PreviewState.reset_view(mut p: PreviewState) {
+    p.zoom_pct = 100i64
+    p.pan_x = 0.0
+    p.pan_y = 0.0
+    p.dragging = false
+}
+
+pub struct CardContextMenuState {
+    pub open: bool = false
+    pub note_id: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub struct EditorState {
+    pub open: bool = false
+    pub note_id: Option<str> = .None
+    pub original: Option<Note> = .None
+    pub draft: NoteDraft = NoteDraft {}
+    pub media_input: str = ""
+    pub drop_highlight: bool = false
+    pub saving: bool = false
+    pub session_gen: u64 = 0u64
+    pub doc_rev: u64 = 0u64
+    pub x: f32 = 100.0
+    pub y: f32 = 100.0
+    pub w: f32 = EDITOR_DEFAULT_W
+    pub h: f32 = EDITOR_DEFAULT_H
+}
+
+pub struct DockRuntimeState {
+    pub mode: bool = false
+    pub visible: bool = false
+    pub main_hidden: bool = false
+    pub transition_gen: u64 = 0u64
+    pub fade_active: bool = false
+    pub fade_start_ms: i64 = 0i64
+    pub fade_opacity: f32 = 1.0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub edge: Option<DockEdge> = .None
+    pub half_hidden: bool = false
+    pub hovered: bool = false
+    pub menu_open: bool = false
+    pub menu_x: f32 = 0.0
+    pub menu_y: f32 = 0.0
+    pub dragging: bool = false
+    pub drag_moved: bool = false
+    pub drag_start_screen_x: f32 = 0.0
+    pub drag_start_screen_y: f32 = 0.0
+    pub drag_start_win_x: f32 = 0.0
+    pub drag_start_win_y: f32 = 0.0
+    pub suppress_click_until_ms: i64 = 0i64
+    pub return_snap_at_ms: i64 = 0i64
+    pub anchor_cache: Option<DockAnchorCache> = .None
+    pub clip: Option<ClipRegion> = .None
+}
+
+pub struct UpdateRuntimeState {
+    pub phase: UpdatePhase = .Idle
+    pub checking: bool = false
+    pub startup_checked: bool = false
+    pub schedule_registered: bool = false
+    pub next_scheduled_ms: i64 = 0i64
+    pub available: Option<ReleaseInfo> = .None
+    pub progress: UpdateProgress = UpdateProgress {}
+    pub cancel_requested: bool = false
+    pub check_gen: u64 = 0u64
+    pub op_gen: u64 = 0u64
+    pub bundle: BundleType = .Portable
+    pub prepare_req_id: u64 = 0u64
+    pub prepare_started_ms: i64 = 0i64
+    pub allow_http_local: bool = false
+}
+
+@derive(Copy)
+pub struct ImageCacheEntry {
+    pub main_slot_id: u32 = 0u32
+    pub editor_slot_id: u32 = 0u32
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub failed: bool = false
+    pub loading: bool = false
+}
+
+pub struct AppState {
+    pub storage: Storage
+    pub notes: Vec<Note> = []
+    pub settings: AppSettings = AppSettings {}
+    pub system_lang: Language = .En
+    pub modal: ActiveModal = .None
+    pub preview: PreviewState = PreviewState {}
+    pub card_menu: CardContextMenuState = CardContextMenuState {}
+    pub editor: EditorState = EditorState {}
+    pub dock: DockRuntimeState = DockRuntimeState {}
+    pub update: UpdateRuntimeState = UpdateRuntimeState {}
+    pub toast: Option<ToastState> = .None
+    pub toast_seq: u64 = 0u64
+
+    // Main window geometry (logical pts) & scale.
+    pub main_x: f32 = 400.0
+    pub main_y: f32 = 160.0
+    pub main_w: f32 = MAIN_DEFAULT_W
+    pub main_h: f32 = MAIN_DEFAULT_H
+    pub main_scale: f32 = 1.0
+    pub work_area: ScreenRect = ScreenRect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 }
+    pub main_visible: bool = true
+    pub main_minimized: bool = false
+    pub window_save_dirty: bool = false
+    pub window_save_at_ms: i64 = 0i64
+
+    // Interactive card UI state.
+    pub hovered_card_id: str = ""
+    pub action_bar_note_id: str = ""
+    pub action_bar_close_at_ms: i64 = 0i64
+    pub color_popover_note_id: str = ""
+    pub color_popover_x: f32 = 0.0
+    pub color_popover_y: f32 = 0.0
+
+    // Card drag-reorder & height resize state.
+    pub dragging_note_id: str = ""
+    pub drag_target_note_id: str = ""
+    pub drag_placement: DropPlacement = .Before
+    pub resizing_note_id: str = ""
+    pub resize_start_h: f32 = 44.0
+    pub resize_preview_h: Option<i64> = .None
+    pub last_sort_end_ms: i64 = 0i64
+    pub last_resize_end_ms: i64 = 0i64
+
+    // Mutation locks & monotonic counters.
+    pub import_busy: bool = false
+    pub delete_all_busy: bool = false
+    pub id_counter: u64 = 1u64
+    pub quit_requested: bool = false
+    pub relaunch_requested: bool = false
+    pub pending_clipboard_write: Option<str> = .None
+    pub last_now_ms: i64 = 0i64
+
+    // Cached decoded image metadata keyed by attachment value.
+    pub image_cache: Map<str, ImageCacheEntry> = Map.new<str, ImageCacheEntry>()
+    pub next_image_slot: u32 = 1u32
+}
+
+pub enum Msg {
+    Noop
+    Tick { now_ms: i64 }
+
+    // Titlebar & window controls
+    ToggleAlwaysOnTop
+    MinimizeWindow { target: WindowTarget }
+    CloseMainWindow
+    MoveWindow { target: WindowTarget, x: f32, y: f32, now_ms: i64 }
+    ResizeWindow { target: WindowTarget, w: f32, h: f32, now_ms: i64 }
+
+    // Main toolbar & language
+    OpenNewNote
+    OpenEditNote { note_id: str }
+    OpenConfirmDeleteAll
+    CancelModal
+    ConfirmDeleteAll
+    OpenSettings
+    ToggleLanguage
+
+    // Card interactions
+    CopyNote { note_id: str, from_body: bool, now_ms: i64 }
+    TogglePinNote { note_id: str }
+    DeleteNote { note_id: str }
+    SetNoteColor { note_id: str, color: str }
+    OpenColorPopover { note_id: str, x: f32, y: f32 }
+    CloseColorPopover
+    HoverCard { note_id: str }
+    OpenActionBar { note_id: str }
+    ScheduleCloseActionBar { note_id: str, now_ms: i64 }
+    CancelCloseActionBar
+    OpenCardMenu { note_id: str, x: f32, y: f32 }
+    CloseCardMenu
+
+    // Card drag-sort & text-height resize
+    StartNoteDrag { note_id: str }
+    UpdateNoteDragTarget { target_id: str, placement: DropPlacement }
+    FinishNoteDrag { now_ms: i64 }
+    CancelNoteDrag
+    StartCardResize { note_id: str, start_h: f32 }
+    UpdateCardResize { delta_y: f32, min_h: f32, max_h: f32 }
+    FinishCardResize { now_ms: i64 }
+    CancelCardResize
+
+    // Editor window
+    EditorApplyDocChange { change: ui.EditorChange }
+    EditorContentChanged { text: str }
+    EditorSetColor { color: str }
+    EditorTogglePinned
+    EditorMediaInputChanged { value: str }
+    EditorAddManualMedia { now_ms: i64 }
+    EditorPickImages { now_ms: i64 }
+    EditorPasteClipboardImage { now_ms: i64 }
+    EditorDropLocalPaths { paths: Vec<str>, now_ms: i64 }
+    EditorDropWeb { html_imgs: Vec<str>, uri_list: str, plain: str, files: Vec<NoteAttachment>, now_ms: i64 }
+    EditorSetDropHighlight { active: bool }
+    EditorRemoveAttachment { att_id: str }
+    EditorSave { now_ms: i64 }
+    EditorCancel
+
+    // Image Preview (Main & Editor)
+    OpenPreview { host: PreviewHost, images: Vec<NoteAttachment>, index: u64 }
+    ClosePreview
+    PreviewNext
+    PreviewPrev
+    PreviewZoom { up: bool }
+    PreviewReset
+    PreviewArrow { dx: i32, dy: i32, img_w: f32, img_h: f32, stage_w: f32, stage_h: f32 }
+    PreviewPanStart { x: f32, y: f32 }
+    PreviewPanMove { x: f32, y: f32, img_w: f32, img_h: f32, stage_w: f32, stage_h: f32 }
+    PreviewPanEnd
+
+    // Settings, Import/Export, Version link
+    ToggleAutoStart
+    ExportData { now_ms: i64 }
+    ImportData { now_ms: i64 }
+    OpenCurrentReleaseUrl
+
+    // Updater
+    CheckUpdates { silent: bool, now_ms: i64 }
+    OpenUpdateConfirm
+    ConfirmInstallUpdate { now_ms: i64 }
+    CancelUpdate
+
+    // Dock 30px floating Q ball
+    CollapseToDock { use_anchor: bool, now_ms: i64 }
+    DockNativePresented { gen: u64, now_ms: i64 }
+    DockFadeFinished { gen: u64, now_ms: i64 }
+    RestoreFromDock { keep_full: bool, remember_anchor: bool, now_ms: i64 }
+    DockPointerDown { screen_x: f32, screen_y: f32 }
+    DockPointerMove { screen_x: f32, screen_y: f32 }
+    DockPointerUp { screen_x: f32, screen_y: f32, now_ms: i64 }
+    DockPointerCancel
+    DockHoverEnter
+    DockHoverLeave
+    DockOpenMenu { x: f32, y: f32 }
+    DockCloseMenu
+
+    // Tray & Exit
+    TrayEvent { action: TrayAction, now_ms: i64 }
+    RequestQuit { now_ms: i64 }
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+pub fn AppState.next_id(mut s: AppState, prefix: str, now_ms: i64) -> str {
+    let seq = s.id_counter
+    s.id_counter += 1u64
+    "${prefix}-${now_ms}-${seq}"
+}
+
+pub fn AppState.show_toast(mut s: AppState, message: str, kind: ToastKind, now_ms: i64) {
+    let effective_now = if now_ms > 0i64 { now_ms } else { s.last_now_ms }
+    s.toast_seq += 1u64
+    s.toast = .Some(ToastState {
+        message: message.clone(),
+        kind,
+        shown_at_ms: effective_now,
+        seq: s.toast_seq,
+    })
+}
+
+pub fn AppState.sync_tray(s: AppState) needs { TrayHost } {
+    let labels = shared_menu_labels(s.settings.language, s.settings.always_on_top, s.dock.mode)
+    TrayHost.sync_menu(labels, s.settings.always_on_top)
+}
+
+pub fn AppState.find_note_index(s: AppState, id: str) -> Option<u64> {
+    for i in 0u64..s.notes.len() {
+        if s.notes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn AppState.find_note_clone(s: AppState, id: str) -> Option<Note> {
+    match s.find_note_index(id) {
+        .Some(i) => .Some(s.notes[i].clone_note())
+        .None => .None
+    }
+}
+
+pub fn AppState.snapshot_main_window(s: AppState) -> WindowState {
+    let sc = if s.main_scale > 0.0 { s.main_scale } else { 1.0 }
+    WindowState {
+        width: (s.main_w * sc).round().to_i64(),
+        height: (s.main_h * sc).round().to_i64(),
+        x: (s.main_x * sc).round().to_i64(),
+        y: (s.main_y * sc).round().to_i64(),
+    }
+}
+
+priv fn current_tz() -> time.TimeZone needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("TZ") is .Some(tz_raw) {
+        let trimmed = tz_raw.trim()
+        if !trimmed.is_empty() {
+            let name = if trimmed.starts_with(":") {
+                trimmed[1u64..trimmed.len()].clone()
+            } else {
+                trimmed.clone()
+            }
+            let loaded: Option<time.TimeZone> = try time.load_system(name)
+            if loaded is .Some(z) { return z }
+        }
+    }
+    let local_bytes: Option<Vec<u8>> = try std.sys.Fs.read("/etc/localtime")
+    if local_bytes is .Some(raw) {
+        let parsed: Option<time.TimeZone> = try time.TimeZone.parse(raw)
+        if parsed is .Some(z) { return z }
+    }
+    time.TimeZone.utc()
+}
+
+// ============================================================================
+// Boot sequence (FEATURES.md §3.1, §14, BOOT-001..005, DRAFT-004..008)
+// ============================================================================
+
+pub fn boot_app_state(
+    db_path: str,
+    legacy_candidates: Vec<str>,
+    system_lang: Language,
+    work_area: ScreenRect,
+    scale: f32,
+    now_ms: i64,
+    inject_load_fault: DbFaultStage,
+) -> AppState
+    needs { std.sys.Fs, std.sys.Env, AutoStartHost, TrayHost } {
+    // 1. Migrate legacy DB BEFORE opening/creating new DB (DB-002..005).
+    let _ = try {
+        let _ = migrate_legacy_database_before_open(
+            db_path,
+            legacy_candidates,
+            inject_load_fault == .LegacyCopy,
+        )?
+    }
+
+    let storage = Storage.new(db_path, system_lang)
+    if inject_load_fault != .None && inject_load_fault != .LegacyCopy {
+        storage.inject_once(inject_load_fault)
+    }
+
+    let s = AppState {
+        storage: move storage,
+        system_lang,
+        settings: default_settings(system_lang),
+        work_area,
+        main_scale: if scale > 0.0 { scale } else { 1.0 },
+    }
+    s.update.bundle = detect_bundle_type()
+
+    // 2. Load notes & settings. Failure NEVER blocks boot (BOOT-005).
+    let load_ok = try {
+        let data = s.storage.load_app_data()?
+        s.notes = sort_notes(data.notes)
+        s.settings = data.settings
+        true
+    } catch {
+        StorageError.Db { .. } | StorageError.Io { .. } | StorageError.Fault { .. } => {
+            s.notes = []
+            s.settings = default_settings(system_lang)
+            let tr = strings(s.settings.language)
+            s.show_toast(tr.load_failed, .Error, now_ms)
+            false
+        }
+    }
+
+    // 3. Always show full main window on launch; clear stale dock session (BOOT-001/002).
+    let had_stale_dock = s.settings.docked || s.settings.keep_full_main
+    s.settings.docked = false
+    s.settings.keep_full_main = false
+    s.dock.mode = false
+    s.dock.visible = false
+    s.dock.main_hidden = false
+    s.main_visible = true
+    if load_ok && had_stale_dock {
+        let _ = try { s.storage.save_settings(s.settings)? }
+    }
+
+    // 4. Query real OS autostart truth (SETTINGS-002).
+    if (try AutoStartHost.is_enabled()) is .Ok(sys_auto) {
+        s.settings.auto_start = sys_auto
+    }
+
+    // 5. Compute main window initial size (clamped) & launch origin (right - 40px, v-centered) (BOOT-003).
+    let sc = s.main_scale
+    let desired_size = match s.settings.window {
+        .Some(ws) => ScreenSize {
+            w: ws.width.to_f32() / sc,
+            h: ws.height.to_f32() / sc,
+        }
+        .None => ScreenSize { w: MAIN_DEFAULT_W, h: MAIN_DEFAULT_H }
+    }
+    let clamped = clamp_window_size(
+        desired_size,
+        ScreenSize { w: MAIN_MIN_W, h: MAIN_MIN_H },
+        ScreenSize { w: MAIN_MAX_W, h: MAIN_MAX_H },
+        .Some(work_area),
+    )
+    s.main_w = clamped.w
+    s.main_h = clamped.h
+    let launch_pos = compute_main_launch_origin(clamped, work_area)
+    s.main_x = launch_pos.x
+    s.main_y = launch_pos.y
+
+    // 6. Sync system tray labels.
+    s.sync_tray()
+
+    // 7. Restore pending update editor draft if valid (DRAFT-004..008).
+    if load_ok {
+        let pending_opt = s.storage.load_pending_update_draft() ?? .None
+        if pending_opt is .Some(pending) {
+            restore_pending_editor_draft(mut s, pending)
+        }
+    }
+
+    // 8. Register daily 17:00 update schedule once (UPDATE-001/002).
+    s.last_now_ms = now_ms
+    if !s.update.schedule_registered {
+        s.update.schedule_registered = true
+        s.update.next_scheduled_ms = next_daily_1700_ms(now_ms, current_tz())
+    }
+    s
+}
+
+priv fn restore_pending_editor_draft(mut s: AppState, pending: PendingUpdateDraft) {
+    let original: Option<Note> = match pending.note_id {
+        .Some(id) => s.find_note_clone(id)
+        .None => .None
+    }
+    let resolved_id: Option<str> = match original {
+        .Some(n) => .Some(n.id.clone())
+        .None => .None
+    }
+    let pos = compute_editor_origin(
+        ScreenPoint { x: s.main_x, y: s.main_y },
+        ScreenSize { w: s.main_w, h: s.main_h },
+        ScreenSize { w: EDITOR_DEFAULT_W, h: EDITOR_DEFAULT_H },
+        s.work_area,
+    )
+    s.editor.session_gen += 1u64
+    s.editor.open = true
+    s.editor.note_id = move resolved_id
+    s.editor.original = move original
+    s.editor.draft = pending.draft.clone_draft()
+    s.editor.media_input = ""
+    s.editor.drop_highlight = false
+    s.editor.saving = false
+    s.editor.doc_rev += 1u64
+    s.editor.x = pos.x
+    s.editor.y = pos.y
+    s.editor.w = EDITOR_DEFAULT_W
+    s.editor.h = EDITOR_DEFAULT_H
+}
+
+// ============================================================================
+// Core State Reducer / Action Dispatcher
+// ============================================================================
+
+priv fn open_editor_session(mut s: AppState, note_id: Option<str>, now_ms: i64)
+    needs { TrayHost } {
+    // If docked, restore full main window first (EDIT-014).
+    if s.dock.mode {
+        s.dock.transition_gen += 1u64
+        s.dock.mode = false
+        s.dock.visible = false
+        s.dock.main_hidden = false
+        s.dock.fade_active = false
+        s.dock.menu_open = false
+        s.main_visible = true
+        s.settings.docked = false
+        s.sync_tray()
+    }
+    let _ = now_ms
+    let target_note: Option<Note> = match note_id {
+        .Some(id) => s.find_note_clone(id)
+        .None => .None
+    }
+    let resolved_id: Option<str> = match target_note {
+        .Some(n) => .Some(n.id.clone())
+        .None => .None
+    }
+    let draft = create_note_draft(match target_note {
+        .Some(n) => .Some(n.clone_note())
+        .None => .None
+    })
+    let pos = compute_editor_origin(
+        ScreenPoint { x: s.main_x, y: s.main_y },
+        ScreenSize { w: s.main_w, h: s.main_h },
+        ScreenSize { w: EDITOR_DEFAULT_W, h: EDITOR_DEFAULT_H },
+        s.work_area,
+    )
+    // Close any editor preview so stale state never leaks across sessions (EDIT-004).
+    if s.preview.open && s.preview.host == .Editor {
+        s.preview.open = false
+        s.preview.reset_view()
+    }
+    s.card_menu.open = false
+    s.color_popover_note_id = ""
+    s.editor.session_gen += 1u64
+    s.editor.open = true
+    s.editor.note_id = move resolved_id
+    s.editor.original = move target_note
+    s.editor.draft = move draft
+    s.editor.media_input = ""
+    s.editor.drop_highlight = false
+    s.editor.saving = false
+    s.editor.doc_rev += 1u64
+    s.editor.x = pos.x
+    s.editor.y = pos.y
+    s.editor.w = EDITOR_DEFAULT_W
+    s.editor.h = EDITOR_DEFAULT_H
+}
+
+priv fn persist_and_sync_window_settings(mut s: AppState, now_ms: i64) -> bool
+    needs { std.sys.Fs } {
+    let next = s.settings
+    next.window = .Some(s.snapshot_main_window())
+    let ok = (try s.storage.save_settings(next)).is_ok()
+    if ok {
+        s.settings = next
+        s.window_save_dirty = false
+        true
+    } else {
+        let tr = strings(s.settings.language)
+        s.show_toast(tr.save_failed, .Error, now_ms)
+        false
+    }
+}
+
+// Saves window state, settings, and pending update draft (if dirty) and flushes DB.
+// Returns `false` if ANY required persistence step fails (TRAY-006, UPDATE-016..019).
+pub fn prepare_safe_exit_or_update(
+    mut s: AppState,
+    now_ms: i64,
+    save_draft: bool,
+) -> bool needs { std.sys.Fs } {
+    // 1. Save main window geometry & settings (never overwrite main size with 30px dock size!).
+    let next_settings = s.settings
+    if !s.dock.mode {
+        next_settings.window = .Some(s.snapshot_main_window())
+    }
+    let saved_settings = (try s.storage.save_settings(next_settings)).is_ok()
+    if !saved_settings {
+        return false
+    }
+    s.settings = next_settings
+    s.window_save_dirty = false
+
+    // 2. Save or clear pending update draft (DRAFT-002/003/009).
+    if save_draft {
+        let orig_opt: Option<Note> = match s.editor.original {
+            .Some(n) => .Some(n.clone_note())
+            .None => .None
+        }
+        let pending = create_pending_update_draft(
+            s.editor.draft,
+            orig_opt,
+            now_ms,
+            s.editor.open,
+        )
+        match pending {
+            .Some(p) => {
+                if (try s.storage.save_pending_update_draft(p)).is_err() { return false }
+            }
+            .None => {
+                if (try s.storage.clear_pending_update_draft()).is_err() { return false }
+            }
+        }
+    }
+
+    // 3. Flush SQLite WAL to disk.
+    (try s.storage.flush_database()).is_ok()
+}
+
+pub fn dispatch_msg(mut s: AppState, move msg: Msg)
+    needs { std.sys.Fs, std.sys.Env, AutoStartHost, DesktopOps, TrayHost, UpdateTransport } {
+    match move msg {
+        .Noop => {}
+        .EditorApplyDocChange { .. } => {}
+        .Tick { now_ms } => handle_tick(mut s, now_ms)
+
+        .ToggleAlwaysOnTop => {
+            // Persist FIRST before updating visible/native topmost state (SETTINGS-005/006).
+            let next = s.settings
+            next.always_on_top = !next.always_on_top
+            let ok = (try s.storage.save_settings(next)).is_ok()
+            if ok {
+                s.settings = next
+                s.sync_tray()
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.save_failed, .Error, 0i64)
+            }
+        }
+
+        .MinimizeWindow { target } => {
+            match target {
+                .Main => s.main_minimized = true
+                .Editor => {}
+                .Dock => {}
+            }
+        }
+
+        .CloseMainWindow => {
+            // Main window close only hides window; app stays resident in tray (WIN-007).
+            s.main_visible = false
+            s.card_menu.open = false
+            s.color_popover_note_id = ""
+        }
+
+        .MoveWindow { target, x, y, now_ms } => {
+            match target {
+                .Main => {
+                    s.main_x = x
+                    s.main_y = y
+                    s.window_save_dirty = true
+                    s.window_save_at_ms = now_ms + WINDOW_SAVE_DEBOUNCE_MS.to_i64()
+                }
+                .Editor => {
+                    s.editor.x = x
+                    s.editor.y = y
+                }
+                .Dock => {
+                    s.dock.x = x
+                    s.dock.y = y
+                }
+            }
+        }
+
+        .ResizeWindow { target, w, h, now_ms } => {
+            match target {
+                .Main => {
+                    let clamped = clamp_window_size(
+                        ScreenSize { w, h },
+                        ScreenSize { w: MAIN_MIN_W, h: MAIN_MIN_H },
+                        ScreenSize { w: MAIN_MAX_W, h: MAIN_MAX_H },
+                        .Some(s.work_area),
+                    )
+                    s.main_w = clamped.w
+                    s.main_h = clamped.h
+                    s.window_save_dirty = true
+                    s.window_save_at_ms = now_ms + WINDOW_SAVE_DEBOUNCE_MS.to_i64()
+                }
+                .Editor => {
+                    let clamped = clamp_window_size(
+                        ScreenSize { w, h },
+                        ScreenSize { w: EDITOR_MIN_W, h: EDITOR_MIN_H },
+                        ScreenSize { w: EDITOR_MAX_W, h: EDITOR_MAX_H },
+                        .Some(s.work_area),
+                    )
+                    s.editor.w = clamped.w
+                    s.editor.h = clamped.h
+                }
+                .Dock => {}
+            }
+        }
+
+        .OpenNewNote => open_editor_session(mut s, .None, 0i64)
+        .OpenEditNote { note_id } => open_editor_session(mut s, .Some(move note_id), 0i64)
+
+        .OpenConfirmDeleteAll => {
+            if !s.notes.is_empty() {
+                s.card_menu.open = false
+                s.color_popover_note_id = ""
+                s.modal = .ConfirmDeleteAll
+            }
+        }
+
+        .CancelModal => {
+            // Installing phase CANNOT be dismissed/cancelled (UPDATE-013).
+            if s.modal == .UpdateProgress && s.update.phase == .Installing {
+                return
+            }
+            if s.modal == .UpdateProgress {
+                s.update.cancel_requested = true
+                s.update.phase = .Idle
+            }
+            s.modal = .None
+        }
+
+        .ConfirmDeleteAll => {
+            if s.delete_all_busy { return }
+            s.delete_all_busy = true
+            let ok = (try s.storage.delete_all_notes()).is_ok()
+            s.delete_all_busy = false
+            if ok {
+                s.notes = []
+                s.modal = .None
+                s.card_menu.open = false
+                s.color_popover_note_id = ""
+            } else {
+                s.modal = .None
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.delete_failed, .Error, 0i64)
+            }
+        }
+
+        .OpenSettings => {
+            s.card_menu.open = false
+            s.color_popover_note_id = ""
+            // Query real system autostart state each time Settings opens (SETTINGS-002).
+            match (try AutoStartHost.is_enabled()) {
+                .Ok(val) => s.settings.auto_start = val
+                .Err { .. } => {
+                    let tr = strings(s.settings.language)
+                    s.show_toast(tr.auto_start_failed, .Error, 0i64)
+                }
+            }
+            s.modal = .Settings
+        }
+
+        .ToggleLanguage => {
+            // Persist language FIRST; keep old language on write error (SETTINGS-007/008).
+            let next = s.settings
+            next.language = next.language.toggle()
+            let ok = (try s.storage.save_settings(next)).is_ok()
+            if ok {
+                s.settings = next
+                s.sync_tray()
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.save_failed, .Error, 0i64)
+            }
+        }
+
+        .CopyNote { note_id, from_body, now_ms } => {
+            if from_body && is_copy_suppressed(now_ms, s.last_sort_end_ms, s.last_resize_end_ms) {
+                return
+            }
+            s.card_menu.open = false
+            let .Some(note) = s.find_note_clone(note_id) else { return }
+            let .Some(text) = resolve_copy_text(note) else { return }
+            let ok = (try DesktopOps.clipboard_write_text(text)).is_ok()
+            let tr = strings(s.settings.language)
+            if ok {
+                s.pending_clipboard_write = .Some(move text)
+                s.show_toast(tr.copied, .Success, now_ms)
+            } else {
+                s.show_toast(tr.copy_failed, .Error, now_ms)
+            }
+        }
+
+        .TogglePinNote { note_id } => {
+            s.card_menu.open = false
+            let .Some(idx) = s.find_note_index(note_id) else { return }
+            let updated = s.notes[idx].clone_note()
+            updated.pinned = !updated.pinned
+            updated.sort_order = get_top_sort_order(s.notes, updated.pinned)
+            let ok = (try s.storage.save_note(updated.clone_note())).is_ok()
+            if ok {
+                s.notes[idx] = move updated
+                s.notes = sort_notes(s.notes)
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.save_failed, .Error, 0i64)
+            }
+        }
+
+        .DeleteNote { note_id } => {
+            s.card_menu.open = false
+            let .Some(idx) = s.find_note_index(note_id) else { return }
+            let ok = (try s.storage.delete_note(s.notes[idx].id)).is_ok()
+            if ok {
+                let next = Vec.with_capacity<Note>(s.notes.len() - 1u64)
+                for i in 0u64..s.notes.len() {
+                    if i != idx { next.push(s.notes[i].clone_note()) }
+                }
+                s.notes = move next
+                if s.color_popover_note_id == note_id { s.color_popover_note_id = "" }
+                if s.action_bar_note_id == note_id { s.action_bar_note_id = "" }
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.delete_failed, .Error, 0i64)
+            }
+        }
+
+        .SetNoteColor { note_id, color } => {
+            let .Some(idx) = s.find_note_index(note_id) else { return }
+            let updated = s.notes[idx].clone_note()
+            updated.color = color.clone()
+            let ok = (try s.storage.save_note(updated.clone_note())).is_ok()
+            s.color_popover_note_id = ""
+            if ok {
+                s.notes[idx] = move updated
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.save_failed, .Error, 0i64)
+            }
+        }
+
+        .OpenColorPopover { note_id, x, y } => {
+            if s.color_popover_note_id == note_id {
+                s.color_popover_note_id = ""
+            } else {
+                s.color_popover_note_id = note_id.clone()
+                s.action_bar_note_id = move note_id
+                s.action_bar_close_at_ms = 0i64
+                s.color_popover_x = x
+                s.color_popover_y = y
+            }
+        }
+
+        .CloseColorPopover => {
+            s.color_popover_note_id = ""
+        }
+
+        .HoverCard { note_id } => {
+            s.hovered_card_id = move note_id
+        }
+
+        .OpenActionBar { note_id } => {
+            s.action_bar_note_id = move note_id
+            s.action_bar_close_at_ms = 0i64
+        }
+
+        .ScheduleCloseActionBar { note_id, now_ms } => {
+            // Keep action bar open while its color popover is active (CARD-013).
+            if !s.color_popover_note_id.is_empty() && s.color_popover_note_id == note_id {
+                return
+            }
+            if s.action_bar_note_id == note_id {
+                s.action_bar_close_at_ms = now_ms + ACTION_CLOSE_DELAY_MS.to_i64()
+            }
+        }
+
+        .CancelCloseActionBar => {
+            s.action_bar_close_at_ms = 0i64
+        }
+
+        .OpenCardMenu { note_id, x, y } => {
+            s.color_popover_note_id = ""
+            if note_id.is_empty() || s.find_note_index(note_id).is_none() {
+                s.card_menu.open = false
+                s.card_menu.note_id = ""
+                return
+            }
+            let pos = clamp_context_menu_position(
+                x,
+                y,
+                148.0,
+                136.0,
+                s.main_w,
+                s.main_h,
+                MENU_VIEWPORT_MARGIN,
+            )
+            s.card_menu.open = true
+            s.card_menu.note_id = move note_id
+            s.card_menu.x = pos.x
+            s.card_menu.y = pos.y
+        }
+
+        .CloseCardMenu => {
+            s.card_menu.open = false
+            s.card_menu.note_id = ""
+        }
+
+        .StartNoteDrag { note_id } => {
+            s.card_menu.open = false
+            s.color_popover_note_id = ""
+            s.dragging_note_id = move note_id
+            s.drag_target_note_id = ""
+        }
+
+        .UpdateNoteDragTarget { target_id, placement } => {
+            if !s.dragging_note_id.is_empty() {
+                s.drag_target_note_id = move target_id
+                s.drag_placement = placement
+            }
+        }
+
+        .FinishNoteDrag { now_ms } => {
+            let dragged = s.dragging_note_id.clone()
+            let target = s.drag_target_note_id.clone()
+            let placement = s.drag_placement
+            s.dragging_note_id = ""
+            s.drag_target_note_id = ""
+            s.last_sort_end_ms = now_ms
+            if dragged.is_empty() || target.is_empty() { return }
+            let .Some(next_order) = reorder_notes_drop(s.notes, dragged, target, placement) else {
+                return
+            }
+            let ok = (try s.storage.save_notes_order(clone_notes(next_order))).is_ok()
+            if ok {
+                s.notes = move next_order
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.save_failed, .Error, now_ms)
+            }
+        }
+
+        .CancelNoteDrag => {
+            s.dragging_note_id = ""
+            s.drag_target_note_id = ""
+        }
+
+        .StartCardResize { note_id, start_h } => {
+            s.resizing_note_id = move note_id
+            s.resize_start_h = start_h
+            s.resize_preview_h = .Some((start_h + 0.5).to_i64())
+        }
+
+        .UpdateCardResize { delta_y, min_h, max_h } => {
+            if s.resizing_note_id.is_empty() { return }
+            let stepped = step_card_text_height(s.resize_start_h, delta_y, min_h, max_h)
+            s.resize_preview_h = .Some(stepped)
+        }
+
+        .FinishCardResize { now_ms } => {
+            let nid = s.resizing_note_id.clone()
+            let preview_h = s.resize_preview_h
+            s.resizing_note_id = ""
+            s.resize_preview_h = .None
+            s.last_resize_end_ms = now_ms
+            if nid.is_empty() { return }
+            let .Some(next_h) = preview_h else { return }
+            let .Some(idx) = s.find_note_index(nid) else { return }
+            if s.notes[idx].text_height == .Some(next_h) { return }
+            let updated = s.notes[idx].clone_note()
+            updated.text_height = .Some(next_h)
+            let ok = (try s.storage.save_note(updated.clone_note())).is_ok()
+            if ok {
+                s.notes[idx] = move updated
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.save_failed, .Error, now_ms)
+            }
+        }
+
+        .CancelCardResize => {
+            s.resizing_note_id = ""
+            s.resize_preview_h = .None
+        }
+
+        // --- Editor messages ---
+        .EditorContentChanged { text } => {
+            s.editor.draft.content = move text
+        }
+
+        .EditorSetColor { color } => {
+            s.editor.draft.color = move color
+        }
+
+        .EditorTogglePinned => {
+            s.editor.draft.pinned = !s.editor.draft.pinned
+        }
+
+        .EditorMediaInputChanged { value } => {
+            s.editor.media_input = move value
+        }
+
+        .EditorAddManualMedia { now_ms } => {
+            let id = s.next_id("att", now_ms)
+            if classify_manual_media(s.editor.media_input, id, now_ms) is .Some(att) {
+                s.editor.draft.attachments.push(move att)
+                s.editor.media_input = ""
+            }
+        }
+
+        .EditorPickImages { now_ms } => {
+            let tr = strings(s.settings.language)
+            let picked = DesktopOps.pick_images(tr.add_image) catch {
+                OsError.Failed { .. } | OsError.Unsupported => {
+                    s.show_toast(tr.file_read_failed, .Error, now_ms)
+                    return
+                }
+            }
+            let .Some(paths) = picked else { return }
+            let had_error = false
+            for i in 0u64..paths.len() {
+                let id = s.next_id("img", now_ms + i.to_i64())
+                match (try embed_local_image_file(paths[i], id, now_ms + i.to_i64())) {
+                    .Ok(att) => s.editor.draft.attachments.push(move att)
+                    .Err { .. } => had_error = true
+                }
+            }
+            if had_error {
+                s.show_toast(tr.file_read_failed, .Error, now_ms)
+            }
+        }
+
+        .EditorPasteClipboardImage { now_ms } => {
+            let png_opt = DesktopOps.clipboard_read_png() ?? .None
+            let .Some(png) = png_opt else { return }
+            if png.is_empty() { return }
+            let id = s.next_id("clip", now_ms)
+            if (try embed_clipboard_png(png.view_of(), id, now_ms)) is .Ok(att) {
+                s.editor.draft.attachments.push(move att)
+            }
+        }
+
+        .EditorDropLocalPaths { paths, now_ms } => {
+            s.editor.drop_highlight = false
+            for i in 0u64..paths.len() {
+                let p = paths[i].trim()
+                if p.is_empty() { continue }
+                let id = s.next_id("drop", now_ms + i.to_i64())
+                let kind = infer_attachment_kind(.Path, p)
+                let seg = last_path_segment(p)
+                s.editor.draft.attachments.push(NoteAttachment {
+                    id: move id,
+                    kind,
+                    source: .Path,
+                    value: p.clone(),
+                    name: if seg.is_empty() { .None } else { .Some(seg) },
+                    created_at: now_ms + i.to_i64(),
+                })
+            }
+        }
+
+        .EditorDropWeb { html_imgs, uri_list, plain, files, now_ms } => {
+            s.editor.drop_highlight = false
+            let prefix = s.next_id("wdrop", now_ms)
+            let resolved = resolve_web_drop(html_imgs, uri_list, plain, files, prefix, now_ms)
+            for att in move resolved {
+                s.editor.draft.attachments.push(move att)
+            }
+        }
+
+        .EditorSetDropHighlight { active } => {
+            s.editor.drop_highlight = active
+        }
+
+        .EditorRemoveAttachment { att_id } => {
+            // Remove ONLY the attachment with exact matching `id` (ATTACH-009).
+            let kept = Vec.with_capacity<NoteAttachment>(s.editor.draft.attachments.len())
+            for att in s.editor.draft.attachments {
+                if att.id != att_id {
+                    kept.push(att.clone_item())
+                }
+            }
+            s.editor.draft.attachments = move kept
+        }
+
+        .EditorSave { now_ms } => {
+            if !s.editor.open || s.editor.saving { return }
+            if draft_is_empty_for_save(s.editor.draft) {
+                // Empty content & no attachments -> cancel without creating empty note (EDIT-008).
+                s.editor.open = false
+                s.editor.note_id = .None
+                s.editor.original = .None
+                s.editor.draft = NoteDraft {}
+                let _ = try { s.storage.clear_pending_update_draft()? }
+                return
+            }
+            s.editor.saving = true
+            let trimmed_content = normalize_save_content(s.editor.draft.content)
+            let existing_idx: Option<u64> = match s.editor.note_id {
+                .Some(id) => s.find_note_index(id)
+                .None => .None
+            }
+            let note_to_save = match existing_idx {
+                .Some(idx) => {
+                    let prev = s.notes[idx].clone_note()
+                    let pin_changed = prev.pinned != s.editor.draft.pinned
+                    let next_sort = if pin_changed {
+                        get_top_sort_order(s.notes, s.editor.draft.pinned)
+                    } else {
+                        prev.sort_order
+                    }
+                    Note {
+                        id: prev.id,
+                        content: move trimmed_content,
+                        color: s.editor.draft.color.clone(),
+                        pinned: s.editor.draft.pinned,
+                        sort_order: next_sort,
+                        text_height: prev.text_height,
+                        attachments: clone_attachments(s.editor.draft.attachments),
+                        created_at: prev.created_at,
+                        updated_at: now_ms,
+                    }
+                }
+                .None => {
+                    let new_id = s.next_id("note", now_ms)
+                    let top_sort = get_top_sort_order(s.notes, s.editor.draft.pinned)
+                    Note {
+                        id: move new_id,
+                        content: move trimmed_content,
+                        color: s.editor.draft.color.clone(),
+                        pinned: s.editor.draft.pinned,
+                        sort_order: top_sort,
+                        text_height: .None,
+                        attachments: clone_attachments(s.editor.draft.attachments),
+                        created_at: now_ms,
+                        updated_at: now_ms,
+                    }
+                }
+            }
+            let ok = (try s.storage.save_note(note_to_save.clone_note())).is_ok()
+            s.editor.saving = false
+            let tr = strings(s.settings.language)
+            if !ok {
+                // Keep editor & draft intact on save failure (EDIT-011).
+                s.show_toast(tr.save_failed, .Error, now_ms)
+                return
+            }
+            match existing_idx {
+                .Some(idx) => s.notes[idx] = move note_to_save
+                .None => s.notes.push(move note_to_save)
+            }
+            s.notes = sort_notes(s.notes)
+            s.editor.open = false
+            s.editor.note_id = .None
+            s.editor.original = .None
+            s.editor.draft = NoteDraft {}
+            s.editor.media_input = ""
+            if s.preview.open && s.preview.host == .Editor {
+                s.preview.open = false
+                s.preview.reset_view()
+            }
+            let _ = try { s.storage.clear_pending_update_draft()? }
+            s.show_toast(tr.saved, .Success, now_ms)
+        }
+
+        .EditorCancel => {
+            s.editor.open = false
+            s.editor.note_id = .None
+            s.editor.original = .None
+            s.editor.draft = NoteDraft {}
+            s.editor.media_input = ""
+            s.editor.drop_highlight = false
+            s.editor.saving = false
+            if s.preview.open && s.preview.host == .Editor {
+                s.preview.open = false
+                s.preview.reset_view()
+            }
+            let _ = try { s.storage.clear_pending_update_draft()? }
+        }
+
+        // --- Image Preview messages ---
+        .OpenPreview { host, images, index } => {
+            if images.is_empty() { return }
+            let clamped_idx = if index < images.len() { index } else { 0u64 }
+            s.preview.req_gen += 1u64
+            s.preview.open = true
+            s.preview.host = host
+            s.preview.images = move images
+            s.preview.index = clamped_idx
+            s.preview.reset_view()
+        }
+
+        .ClosePreview => {
+            s.preview.req_gen += 1u64
+            s.preview.open = false
+            s.preview.reset_view()
+        }
+
+        .PreviewNext => {
+            if !s.preview.open || s.preview.images.len() <= 1u64 { return }
+            s.preview.req_gen += 1u64
+            s.preview.index = preview_cycle_index(s.preview.index, s.preview.images.len(), true)
+            s.preview.reset_view()
+        }
+
+        .PreviewPrev => {
+            if !s.preview.open || s.preview.images.len() <= 1u64 { return }
+            s.preview.req_gen += 1u64
+            s.preview.index = preview_cycle_index(s.preview.index, s.preview.images.len(), false)
+            s.preview.reset_view()
+        }
+
+        .PreviewZoom { up } => {
+            if !s.preview.open { return }
+            s.preview.zoom_pct = preview_step_zoom(s.preview.zoom_pct, up)
+            if s.preview.zoom_pct <= 100i64 {
+                s.preview.pan_x = 0.0
+                s.preview.pan_y = 0.0
+                s.preview.dragging = false
+            }
+        }
+
+        .PreviewReset => {
+            if !s.preview.open { return }
+            s.preview.reset_view()
+        }
+
+        .PreviewArrow { dx, dy, img_w, img_h, stage_w, stage_h } => {
+            if !s.preview.open { return }
+            if s.preview.zoom_pct <= 100i64 {
+                // At <= 100%: Left/Right cycle image; Up/Down do nothing (PREVIEW-008).
+                if dx < 0i32 && s.preview.images.len() > 1u64 {
+                    s.preview.index = preview_cycle_index(s.preview.index, s.preview.images.len(), false)
+                    s.preview.reset_view()
+                } else if dx > 0i32 && s.preview.images.len() > 1u64 {
+                    s.preview.index = preview_cycle_index(s.preview.index, s.preview.images.len(), true)
+                    s.preview.reset_view()
+                }
+                return
+            }
+            // At > 100%: arrow keys pan 36px (Left moves image right +36, Up moves image down +36).
+            let raw_x = s.preview.pan_x + (-dx).to_f32() * PREVIEW_PAN_STEP
+            let raw_y = s.preview.pan_y + (-dy).to_f32() * PREVIEW_PAN_STEP
+            let (cx, cy) = preview_clamp_pan(raw_x, raw_y, img_w, img_h, stage_w, stage_h, s.preview.zoom_pct)
+            s.preview.pan_x = cx
+            s.preview.pan_y = cy
+        }
+
+        .PreviewPanStart { x, y } => {
+            if !s.preview.open || s.preview.zoom_pct <= 100i64 { return }
+            s.preview.dragging = true
+            s.preview.drag_start_x = x
+            s.preview.drag_start_y = y
+            s.preview.pan_start_x = s.preview.pan_x
+            s.preview.pan_start_y = s.preview.pan_y
+        }
+
+        .PreviewPanMove { x, y, img_w, img_h, stage_w, stage_h } => {
+            if !s.preview.open || !s.preview.dragging || s.preview.zoom_pct <= 100i64 { return }
+            let raw_x = s.preview.pan_start_x + (x - s.preview.drag_start_x)
+            let raw_y = s.preview.pan_start_y + (y - s.preview.drag_start_y)
+            let (cx, cy) = preview_clamp_pan(raw_x, raw_y, img_w, img_h, stage_w, stage_h, s.preview.zoom_pct)
+            s.preview.pan_x = cx
+            s.preview.pan_y = cy
+        }
+
+        .PreviewPanEnd => {
+            s.preview.dragging = false
+        }
+
+        // --- Settings, Import/Export, Version link ---
+        .ToggleAutoStart => {
+            let tr = strings(s.settings.language)
+            let prev = s.settings.auto_start
+            let target = !prev
+            let os_ok = (try AutoStartHost.set_enabled(target)).is_ok()
+            if !os_ok {
+                s.show_toast(tr.auto_start_failed, .Error, 0i64)
+                return
+            }
+            let next = s.settings
+            next.auto_start = target
+            let db_ok = (try s.storage.save_settings(next)).is_ok()
+            if !db_ok {
+                // Attempt to roll back OS autostart state when DB persistence fails (SETTINGS-004).
+                let _ = try { AutoStartHost.set_enabled(prev)? }
+                s.show_toast(tr.auto_start_failed, .Error, 0i64)
+                return
+            }
+            s.settings = next
+            s.show_toast(tr.auto_start_updated, .Success, 0i64)
+        }
+
+        .ExportData { now_ms } => {
+            let tr = strings(s.settings.language)
+            let default_name = format_export_filename(now_ms, current_tz())
+            let picked = DesktopOps.pick_export_json(tr.export_label, default_name) catch {
+                OsError.Failed { .. } | OsError.Unsupported => {
+                    s.show_toast(tr.export_failed, .Error, now_ms)
+                    return
+                }
+            }
+            // Cancel save dialog -> silent no-op (EXPORT-004).
+            let .Some(dest_path) = picked else { return }
+            let payload = encode_export_payload_json(
+                AppData {
+                    notes: clone_notes(s.notes),
+                    settings: s.settings,
+                },
+                now_ms,
+            )
+            let wrote = (try std.sys.write_text(dest_path, payload)).is_ok()
+            if wrote {
+                s.show_toast(tr.exported, .Success, now_ms)
+            } else {
+                s.show_toast(tr.export_failed, .Error, now_ms)
+            }
+        }
+
+        .ImportData { now_ms } => {
+            if s.import_busy { return }
+            s.import_busy = true
+            defer { s.import_busy = false }
+            let tr = strings(s.settings.language)
+            let picked = DesktopOps.pick_import_json(tr.import_label) catch {
+                OsError.Failed { .. } | OsError.Unsupported => {
+                    s.show_toast(tr.import_failed, .Error, now_ms)
+                    return
+                }
+            }
+            // Cancel open dialog -> silent no-op (IMPORT-002).
+            let .Some(src_path) = picked else { return }
+            let raw = std.sys.Fs.read_text(src_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    s.show_toast(tr.import_failed, .Error, now_ms)
+                    return
+                }
+            }
+            let parsed = parse_import_payload(raw, s.system_lang, now_ms) catch {
+                CodecError.InvalidJson | CodecError.InvalidRoot => {
+                    s.show_toast(tr.import_failed, .Error, now_ms)
+                    return
+                }
+            }
+            let replaced = (try s.storage.replace_app_data(AppData {
+                notes: clone_notes(parsed.notes),
+                settings: parsed.settings,
+            })).is_ok()
+            if !replaced {
+                s.show_toast(tr.import_failed, .Error, now_ms)
+                return
+            }
+            s.notes = sort_notes(parsed.notes)
+            s.settings = parsed.settings
+            s.sync_tray()
+            // Sync OS autostart; report honestly if OS application fails after DB commit (IMPORT-010).
+            let os_auto_ok = (try AutoStartHost.set_enabled(s.settings.auto_start)).is_ok()
+            let next_tr = strings(s.settings.language)
+            if os_auto_ok {
+                s.show_toast(next_tr.imported, .Success, now_ms)
+            } else {
+                s.show_toast(next_tr.auto_start_failed, .Error, now_ms)
+            }
+        }
+
+        .OpenCurrentReleaseUrl => {
+            let url = release_tag_url(APP_VERSION)
+            let _ = try { DesktopOps.open_url(url)? }
+        }
+
+        // --- Updater messages ---
+        .CheckUpdates { silent, now_ms } => handle_check_updates(mut s, silent, now_ms)
+
+        .OpenUpdateConfirm => {
+            if s.update.available.is_some() && s.update.phase == .Idle {
+                s.modal = .UpdateConfirm
+            }
+        }
+
+        .ConfirmInstallUpdate { now_ms } => handle_confirm_install_update(mut s, now_ms)
+
+        .CancelUpdate => {
+            // Installing phase CANNOT be cancelled (UPDATE-013).
+            if s.update.phase == .Installing { return }
+            s.update.cancel_requested = true
+            s.update.phase = .Idle
+            s.update.op_gen += 1u64
+            if s.modal == .UpdateProgress || s.modal == .UpdateConfirm {
+                s.modal = .None
+            }
+        }
+
+        // --- Dock 30px Floating Q Ball messages (DOCK-001..025) ---
+        .CollapseToDock { use_anchor, now_ms } => handle_collapse_to_dock(mut s, use_anchor, now_ms)
+        .DockNativePresented { gen, now_ms } => handle_dock_presented(mut s, gen, now_ms)
+        .DockFadeFinished { gen, now_ms } => handle_dock_fade_finished(mut s, gen, now_ms)
+        .RestoreFromDock { keep_full, remember_anchor, now_ms } => {
+            handle_restore_from_dock(mut s, keep_full, remember_anchor, now_ms)
+        }
+        .DockPointerDown { screen_x, screen_y } => {
+            s.dock.menu_open = false
+            s.dock.dragging = true
+            s.dock.drag_moved = false
+            s.dock.drag_start_screen_x = screen_x
+            s.dock.drag_start_screen_y = screen_y
+            // Cancel half-hide & clear clip immediately on drag start (DOCK-010).
+            if s.dock.half_hidden {
+                if s.dock.edge is .Some(e) {
+                    let rev = dock_revealed_origin(
+                        ScreenPoint { x: s.dock.x, y: s.dock.y },
+                        e,
+                        s.work_area,
+                    )
+                    s.dock.x = rev.x
+                    s.dock.y = rev.y
+                }
+                s.dock.half_hidden = false
+                s.dock.clip = .None
+            }
+            s.dock.return_snap_at_ms = 0i64
+            s.dock.drag_start_win_x = s.dock.x
+            s.dock.drag_start_win_y = s.dock.y
+        }
+        .DockPointerMove { screen_x, screen_y } => {
+            if !s.dock.dragging { return }
+            let dx = screen_x - s.dock.drag_start_screen_x
+            let dy = screen_y - s.dock.drag_start_screen_y
+            if !s.dock.drag_moved && dock_exceeds_drag_threshold(dx, dy) {
+                s.dock.drag_moved = true
+                s.dock.anchor_cache = .None
+            }
+            if s.dock.drag_moved {
+                // 1:1 displacement relative to initial press anchor (DOCK-003), clamped to work area (DOCK-005).
+                let next = clamp_dock_origin(
+                    ScreenPoint {
+                        x: s.dock.drag_start_win_x + dx,
+                        y: s.dock.drag_start_win_y + dy,
+                    },
+                    s.work_area,
+                )
+                s.dock.x = next.x
+                s.dock.y = next.y
+            }
+        }
+        .DockPointerUp { screen_x, screen_y, now_ms } => {
+            if !s.dock.dragging { return }
+            let dx = screen_x - s.dock.drag_start_screen_x
+            let dy = screen_y - s.dock.drag_start_screen_y
+            let was_drag = s.dock.drag_moved || dock_exceeds_drag_threshold(dx, dy)
+            s.dock.dragging = false
+            s.dock.drag_moved = false
+            if !was_drag {
+                // Click (<= 4px) restores main window, remembering edge anchor for 5 min (DOCK-002/015).
+                if now_ms >= s.dock.suppress_click_until_ms {
+                    handle_restore_from_dock(mut s, true, true, now_ms)
+                }
+                return
+            }
+            s.dock.suppress_click_until_ms = now_ms + 300i64
+            let final_pt = clamp_dock_origin(
+                ScreenPoint {
+                    x: s.dock.drag_start_win_x + dx,
+                    y: s.dock.drag_start_win_y + dy,
+                },
+                s.work_area,
+            )
+            s.dock.x = final_pt.x
+            s.dock.y = final_pt.y
+            match detect_dock_snap_edge(final_pt, s.work_area) {
+                .Some(edge) => {
+                    let hidden = dock_half_hidden_origin(final_pt, edge, s.work_area)
+                    s.dock.edge = .Some(edge)
+                    s.dock.x = hidden.x
+                    s.dock.y = hidden.y
+                    s.dock.half_hidden = true
+                    s.dock.clip = .Some(dock_clip_region(edge, s.main_scale))
+                    s.settings.dock_edge = .Some(edge)
+                    let _ = try { s.storage.save_settings(s.settings)? }
+                }
+                .None => {
+                    s.dock.edge = .None
+                    s.dock.half_hidden = false
+                    s.dock.clip = .None
+                    s.settings.dock_edge = .None
+                    let _ = try { s.storage.save_settings(s.settings)? }
+                }
+            }
+        }
+        .DockPointerCancel => {
+            s.dock.dragging = false
+            s.dock.drag_moved = false
+            s.dock.suppress_click_until_ms = 0i64
+        }
+        .DockHoverEnter => {
+            s.dock.hovered = true
+            if s.dock.dragging || s.dock.menu_open { return }
+            s.dock.return_snap_at_ms = 0i64
+            if s.dock.half_hidden {
+                if s.dock.edge is .Some(e) {
+                    let rev = dock_revealed_origin(
+                        ScreenPoint { x: s.dock.x, y: s.dock.y },
+                        e,
+                        s.work_area,
+                    )
+                    s.dock.x = rev.x
+                    s.dock.y = rev.y
+                    s.dock.half_hidden = false
+                    s.dock.clip = .None
+                }
+            }
+        }
+        .DockHoverLeave => {
+            s.dock.hovered = false
+            // Freeze half-hide while context menu is open or dragging (DOCK-012).
+            if s.dock.dragging || s.dock.menu_open || s.dock.return_snap_at_ms > 0i64 { return }
+            if !s.dock.half_hidden {
+                if s.dock.edge is .Some(e) {
+                    let hid = dock_half_hidden_origin(
+                        ScreenPoint { x: s.dock.x, y: s.dock.y },
+                        e,
+                        s.work_area,
+                    )
+                    s.dock.x = hid.x
+                    s.dock.y = hid.y
+                    s.dock.half_hidden = true
+                    s.dock.clip = .Some(dock_clip_region(e, s.main_scale))
+                }
+            }
+        }
+        .DockOpenMenu { x, y } => {
+            // Freeze half-hide while menu is open (DOCK-012).
+            s.dock.return_snap_at_ms = 0i64
+            s.dock.menu_open = true
+            s.dock.menu_x = x
+            s.dock.menu_y = y
+        }
+        .DockCloseMenu => {
+            s.dock.menu_open = false
+            if !s.dock.hovered && !s.dock.dragging && !s.dock.half_hidden {
+                if s.dock.edge is .Some(e) {
+                    let hid = dock_half_hidden_origin(
+                        ScreenPoint { x: s.dock.x, y: s.dock.y },
+                        e,
+                        s.work_area,
+                    )
+                    s.dock.x = hid.x
+                    s.dock.y = hid.y
+                    s.dock.half_hidden = true
+                    s.dock.clip = .Some(dock_clip_region(e, s.main_scale))
+                }
+            }
+        }
+
+        // --- Tray & Exit ---
+        .TrayEvent { action, now_ms } => {
+            match action {
+                .LeftClick => {
+                    if s.dock.mode {
+                        handle_restore_from_dock(mut s, true, false, now_ms)
+                    } else {
+                        s.main_minimized = false
+                        s.main_visible = true
+                    }
+                }
+                .ToggleTopmost => dispatch_msg(mut s, .ToggleAlwaysOnTop)
+                .ToggleLanguage => dispatch_msg(mut s, .ToggleLanguage)
+                .ToggleDock => {
+                    if s.dock.mode {
+                        handle_restore_from_dock(mut s, true, false, now_ms)
+                    } else {
+                        handle_collapse_to_dock(mut s, false, now_ms)
+                    }
+                }
+                .Quit => dispatch_msg(mut s, .RequestQuit { now_ms })
+            }
+        }
+
+        .RequestQuit { now_ms } => {
+            let ok = prepare_safe_exit_or_update(mut s, now_ms, true)
+            if ok {
+                TrayHost.shutdown()
+                s.quit_requested = true
+            } else {
+                let tr = strings(s.settings.language)
+                s.show_toast(tr.save_failed, .Error, now_ms)
+            }
+        }
+    }
+}
+
+priv fn handle_tick(mut s: AppState, now_ms: i64)
+    needs { std.sys.Fs, std.sys.Env, UpdateTransport } {
+    if now_ms > s.last_now_ms { s.last_now_ms = now_ms }
+    // 1. Expire toast at exact 1700ms boundary (VISUAL-006).
+    if s.toast is .Some(t) {
+        if !is_toast_active(t, now_ms) {
+            s.toast = .None
+        }
+    }
+
+    // 2. Action bar delayed close at 150ms boundary (CARD-011).
+    if s.action_bar_close_at_ms > 0i64 && now_ms >= s.action_bar_close_at_ms {
+        if s.color_popover_note_id.is_empty() {
+            s.action_bar_note_id = ""
+        }
+        s.action_bar_close_at_ms = 0i64
+    }
+
+    // 3. Debounced window geometry persistence at 300ms (WIN-002).
+    if s.window_save_dirty && now_ms >= s.window_save_at_ms {
+        let _ = persist_and_sync_window_settings(mut s, now_ms)
+    }
+
+    // 4. Dock fade-in completion at 180ms (DOCK-001/022/025).
+    if s.dock.fade_active {
+        let elapsed = now_ms - s.dock.fade_start_ms
+        if elapsed >= DOCK_FADE_MS.to_i64() {
+            s.dock.fade_opacity = 1.0
+            handle_dock_fade_finished(mut s, s.dock.transition_gen, now_ms)
+        } else if elapsed >= 0i64 {
+            s.dock.fade_opacity = elapsed.to_f32() / DOCK_FADE_MS.to_f32()
+        }
+    }
+
+    // 5. Dock 500ms return-snap delay from first visibility (DOCK-016).
+    if s.dock.return_snap_at_ms > 0i64 && now_ms >= s.dock.return_snap_at_ms {
+        s.dock.return_snap_at_ms = 0i64
+        if s.dock.mode && !s.dock.dragging && !s.dock.hovered && !s.dock.menu_open {
+            if s.dock.edge is .Some(e) {
+                let hid = dock_half_hidden_origin(
+                    ScreenPoint { x: s.dock.x, y: s.dock.y },
+                    e,
+                    s.work_area,
+                )
+                s.dock.x = hid.x
+                s.dock.y = hid.y
+                s.dock.half_hidden = true
+                s.dock.clip = .Some(dock_clip_region(e, s.main_scale))
+            }
+        }
+    }
+
+    // 6. Daily 17:00 scheduled silent update check (UPDATE-002).
+    if s.update.schedule_registered
+        && s.update.next_scheduled_ms > 0i64
+        && now_ms >= s.update.next_scheduled_ms
+    {
+        s.update.next_scheduled_ms = next_daily_1700_ms(now_ms, current_tz())
+        handle_check_updates(mut s, true, now_ms)
+    }
+}
+
+priv fn handle_collapse_to_dock(mut s: AppState, use_anchor: bool, now_ms: i64)
+    needs { std.sys.Fs, TrayHost } {
+    // Save main geometry BEFORE entering dock mode (DOCK-014/022).
+    let saved_win = s.snapshot_main_window()
+    s.settings.window = .Some(saved_win)
+
+    let cached_anchor: Option<DockAnchorCache> = if use_anchor {
+        match s.dock.anchor_cache {
+            .Some(ac) => if dock_anchor_is_valid(ac, now_ms) { .Some(ac) } else { .None }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    s.dock.anchor_cache = .None
+
+    let target = match cached_anchor {
+        .Some(ac) => dock_revealed_origin(ScreenPoint { x: ac.x, y: ac.y }, ac.edge, s.work_area)
+        .None => compute_dock_initial_origin(
+            ScreenPoint { x: s.main_x, y: s.main_y },
+            ScreenSize { w: s.main_w, h: s.main_h },
+            s.work_area,
+        )
+    }
+
+    // Advance transition generation so stale callbacks cannot interfere (DOCK-025).
+    s.dock.transition_gen += 1u64
+    s.dock.mode = true
+    s.dock.visible = true
+    // Main window stays visible until dock finishes first presentation & 180ms fade-in! (WIN-FLOAT-001 / DOCK-022)
+    s.dock.main_hidden = false
+    s.dock.x = target.x
+    s.dock.y = target.y
+    s.dock.edge = match cached_anchor {
+        .Some(ac) => .Some(ac.edge)
+        .None => .None
+    }
+    s.dock.half_hidden = false
+    s.dock.clip = .None
+    s.dock.menu_open = false
+    s.dock.fade_active = false
+    s.dock.fade_opacity = 0.0
+    s.dock.return_snap_at_ms = 0i64
+
+    s.settings.docked = true
+    s.settings.dock_edge = s.dock.edge
+    s.settings.keep_full_main = false
+    let _ = try { s.storage.save_settings(s.settings)? }
+    s.sync_tray()
+}
+
+priv fn handle_dock_presented(mut s: AppState, gen: u64, now_ms: i64) {
+    if gen != s.dock.transition_gen || !s.dock.mode || !s.dock.visible {
+        return
+    }
+    s.dock.fade_active = true
+    s.dock.fade_start_ms = now_ms
+    s.dock.fade_opacity = 0.0
+    // Per WIN-FLOAT-001 & DOCK-016: 500ms return wait starts at first visibility (fade is included inside 500ms).
+    if s.dock.edge.is_some() {
+        s.dock.return_snap_at_ms = now_ms + DOCK_RETURN_SNAP_DELAY_MS.to_i64()
+    }
+}
+
+priv fn handle_dock_fade_finished(mut s: AppState, gen: u64, _now_ms: i64) {
+    if gen != s.dock.transition_gen || !s.dock.mode || !s.dock.visible {
+        return
+    }
+    s.dock.fade_active = false
+    s.dock.fade_opacity = 1.0
+    s.dock.clip = .None
+    // Only now that the dock ball is visible & faded in at foreground, hide main window! (DOCK-022)
+    s.dock.main_hidden = true
+    s.main_visible = false
+}
+
+priv fn handle_restore_from_dock(
+    mut s: AppState,
+    keep_full: bool,
+    remember_anchor: bool,
+    now_ms: i64,
+) needs { std.sys.Fs, TrayHost } {
+    if remember_anchor {
+        if s.dock.edge is .Some(e) {
+            let rev = dock_revealed_origin(
+                ScreenPoint { x: s.dock.x, y: s.dock.y },
+                e,
+                s.work_area,
+            )
+            s.dock.anchor_cache = .Some(DockAnchorCache {
+                edge: e,
+                x: rev.x,
+                y: rev.y,
+                saved_at_ms: now_ms,
+            })
+        } else {
+            s.dock.anchor_cache = .None
+        }
+    } else {
+        s.dock.anchor_cache = .None
+    }
+
+    // Invalidate any in-flight collapse/fade callbacks (DOCK-025).
+    s.dock.transition_gen += 1u64
+    s.dock.mode = false
+    s.dock.visible = false
+    s.dock.main_hidden = false
+    s.dock.fade_active = false
+    s.dock.half_hidden = false
+    s.dock.menu_open = false
+    s.dock.dragging = false
+    s.dock.drag_moved = false
+    s.dock.return_snap_at_ms = 0i64
+    s.dock.clip = .None
+    s.main_minimized = false
+    s.main_visible = true
+
+    s.settings.docked = false
+    s.settings.dock_edge = .None
+    s.settings.keep_full_main = keep_full
+    let _ = try { s.storage.save_settings(s.settings)? }
+    s.sync_tray()
+}
+
+priv fn handle_check_updates(mut s: AppState, silent: bool, now_ms: i64)
+    needs { UpdateTransport } {
+    // Only one check/download/install at a time (UPDATE-001/022).
+    if s.update.checking || s.update.phase != .Idle {
+        return
+    }
+    if silent && s.update.startup_checked && s.update.next_scheduled_ms > now_ms {
+        return
+    }
+    // Manual click when update already cached opens confirm directly without redundant fetch (UPDATE-004).
+    if !silent && s.update.available.is_some() {
+        s.modal = .UpdateConfirm
+        return
+    }
+    s.update.checking = true
+    s.update.phase = .Checking
+    s.update.check_gen += 1u64
+    if silent { s.update.startup_checked = true }
+
+    let res: Result<Vec<ReleaseInfo>, UpdateError> = try { UpdateTransport.fetch_releases()? }
+    s.update.checking = false
+    s.update.phase = .Idle
+
+    let tr = strings(s.settings.language)
+    match move res {
+        .Ok(list) => {
+            let best = select_best_channel_release(APP_VERSION, list)
+            match move best {
+                .Some(rel) => {
+                    s.update.available = .Some(move rel)
+                    if !silent {
+                        s.modal = .UpdateConfirm
+                    }
+                }
+                .None => {
+                    s.update.available = .None
+                    if !silent {
+                        s.show_toast(tr.update_none, .Info, now_ms)
+                    }
+                }
+            }
+        }
+        .Err { .. } => {
+            if !silent {
+                s.show_toast(tr.update_check_failed, .Error, now_ms)
+            }
+        }
+    }
+}
+
+priv fn handle_confirm_install_update(mut s: AppState, now_ms: i64)
+    needs { std.sys.Fs, DesktopOps, TrayHost, UpdateTransport } {
+    if s.update.phase != .Idle && s.update.phase != .Confirming {
+        return
+    }
+    let .Some(rel) = (match s.update.available {
+        .Some(r) => .Some(r.clone_info())
+        .None => .None
+    }) else {
+        s.modal = .None
+        return
+    }
+    let tr = strings(s.settings.language)
+
+    // No installable package for current platform or unknown Linux bundle -> open release page (UPDATE-007).
+    let .Some(asset) = rel.asset else {
+        s.modal = .None
+        let _ = try { DesktopOps.open_url(rel.release_url)? }
+        s.show_toast(tr.update_open_release, .Info, now_ms)
+        return
+    }
+    if s.update.bundle == .Unknown {
+        s.modal = .None
+        let _ = try { DesktopOps.open_url(rel.release_url)? }
+        s.show_toast(tr.update_open_release, .Info, now_ms)
+        return
+    }
+
+    // Validate metadata BEFORE starting download (UPDATE-008).
+    if !validate_update_asset(asset, s.update.allow_http_local) {
+        s.modal = .None
+        s.show_toast(tr.update_download_failed, .Error, now_ms)
+        return
+    }
+
+    // Phase 1: Downloading (cancellable).
+    s.update.op_gen += 1u64
+    s.update.cancel_requested = false
+    s.update.phase = .Downloading
+    s.update.progress = UpdateProgress {}
+    s.modal = .UpdateProgress
+
+    let dl_cancel = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release(move dl_cancel)
+
+    let progress_ref = UpdateProgress {}
+    let dl_res: Result<Vec<u8>, UpdateError> = try {
+        UpdateTransport.download_package(
+            asset,
+            dl_cancel,
+        ) { ev =>
+            progress_ref = reduce_update_progress(.Some(progress_ref), ev)
+        }?
+    }
+    s.update.progress = progress_ref
+
+    let bytes = match move dl_res {
+        .Ok(b) => move b
+        .Err(err) => {
+            s.update.phase = .Idle
+            s.modal = .None
+            if err != .Cancelled {
+                s.show_toast(tr.update_download_failed, .Error, now_ms)
+            }
+            return
+        }
+    }
+
+    if s.update.cancel_requested || (dl_cancel.with { a => a.load(.Acquire) != 0u64 }) {
+        s.update.phase = .Idle
+        s.modal = .None
+        return
+    }
+
+    // Verify exact byte size and SHA-256 BEFORE preparing/installing (UPDATE-014).
+    if !verify_downloaded_bytes(bytes.view_of(), asset.size, asset.sha256) {
+        s.update.phase = .Idle
+        s.modal = .None
+        s.show_toast(tr.update_verify_failed, .Error, now_ms)
+        return
+    }
+
+    // Phase 2: Preparing — save window geometry, settings, dirty editor draft, flush DB (UPDATE-016..019).
+    s.update.phase = .Preparing
+    if s.update.cancel_requested || (dl_cancel.with { a => a.load(.Acquire) != 0u64 }) {
+        s.update.phase = .Idle
+        s.modal = .None
+        return
+    }
+    if !prepare_safe_exit_or_update(mut s, now_ms, true) {
+        s.update.phase = .Idle
+        s.modal = .None
+        s.show_toast(tr.update_prepare_failed, .Error, now_ms)
+        return
+    }
+
+    // Phase 3: Installing (non-cancellable, UPDATE-013).
+    s.update.phase = .Installing
+    let inst_ok = (try UpdateTransport.install_package(asset, bytes.view_of(), s.update.bundle)).is_ok()
+    if !inst_ok {
+        s.update.phase = .Idle
+        s.modal = .None
+        s.show_toast(tr.update_install_failed, .Error, now_ms)
+        return
+    }
+
+    let relaunch_ok = (try UpdateTransport.relaunch_app()).is_ok()
+    if !relaunch_ok {
+        s.update.phase = .Idle
+        s.modal = .None
+        s.show_toast(tr.update_install_failed, .Error, now_ms)
+        return
+    }
+    TrayHost.shutdown()
+    s.relaunch_requested = true
+    s.quit_requested = true
+}

@@ -1,0 +1,353 @@
+namespace q_note
+
+// ============================================================================
+// Independent Editor Window View — Strictly implements FEATURES.md §6 & §15.
+// Background #fff9df, pad top 8, lr 10, bottom 12, gap 12.
+// ============================================================================
+
+pub fn draw_editor_window(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    doc: ui.SharedDocument,
+    doc_owner: ui.authority.Owner,
+    now_ms: i64,
+) {
+    let tr = strings(s.settings.language)
+    let is_edit = s.editor.note_id.is_some()
+    let title = if is_edit { tr.editor_edit_title } else { tr.editor_new_title }
+
+    let shell_st = v.style(ui.Style {
+        bg: .Some(rgb_color(COLOR_EDITOR_BG)),
+        border: .Some(if s.editor.drop_highlight { rgb_color(COLOR_ACCENT) } else { rgba_color(0x1D2735u32, 0.1) }),
+        border_w: if s.editor.drop_highlight { 2.0 } else { 1.0 },
+        radius: WINDOW_RADIUS,
+        clip_children: true,
+    })
+
+    v.stack("editor-root", ui.Box { w: .Fill, h: .Fill, style: shell_st }) { mut v =>
+        // Ctrl/Cmd+V checks clipboard PNG first; leaves plain text paste to v.editor (ATTACH-008).
+        v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .EditorPasteClipboardImage { now_ms })
+
+        v.col("editor-shell", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 12.0,
+        }.with_pad(ui.Insets { top: 8.0, right: 10.0, bottom: 12.0, left: 10.0 })) { mut v =>
+            // 1. Self-drawn titlebar: text only (no duplicate Q mark), 4px bottom pad, 15.12px bold (FEATURES.md §3.3).
+            v.row("editor-titlebar", ui.Box {
+                w: .Fill,
+                h: ui_fixed(24.0),
+                align: .Center,
+                justify: .SpaceBetween,
+            }.with_pad(ui.Insets { top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 })) { mut v =>
+                v.row("drag-area", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.on_drag { ev =>
+                        if ev.kind == .Move {
+                            .Some(.MoveWindow {
+                                target: .Editor,
+                                x: s.editor.x + ev.dx,
+                                y: s.editor.y + ev.dy,
+                                now_ms,
+                            })
+                        } else {
+                            .None
+                        }
+                    }
+                    let t_st = v.style(ui.Style {
+                        color: .Some(rgb_color(COLOR_TEXT_TITLE)),
+                        font: ui_font(15.12, true),
+                    })
+                    v.text("title", title, t_st)
+                }
+                draw_window_controls(
+                    mut v,
+                    s.settings.always_on_top,
+                    move Msg.ToggleAlwaysOnTop,
+                    move Msg.MinimizeWindow { target: .Editor },
+                    move Msg.EditorCancel,
+                )
+            }
+
+            // 2. Top 12-color swatch bar: left-aligned, pad top 8 / lr 12, 20px swatches, 7px gap (FEATURES.md §6.2).
+            let colors = note_colors()
+            v.row("editor-colors", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 7.0,
+                align: .Center,
+            }.with_pad(ui.Insets { top: 8.0, right: 12.0, bottom: 0.0, left: 12.0 })) { mut v =>
+                for i in 0u64..12u64 {
+                    let hex_str = colors[i]
+                    let selected = ascii_lower_str(s.editor.draft.color) == ascii_lower_str(hex_str)
+                    let ring_st = v.style(ui.Style {
+                        bg: .Some(if selected { rgba_color(0x1D2735u32, 0.14) } else { rgba_color(0x000000u32, 0.0) }),
+                        radius: 13.0,
+                        pad: ui.Insets.all(3.0),
+                    })
+                    let sw_st = v.style(ui.Style {
+                        bg: .Some(rgb_color(parse_hex_color(hex_str, 0xFFF9DBu32))),
+                        border: .Some(if selected { rgb_color(COLOR_TEXT_PRIMARY) } else { rgba_color(0x1D2735u32, 0.22) }),
+                        border_w: if selected { 1.5 } else { 1.0 },
+                        radius: 10.0,
+                    })
+                    v.row("sw-ring-$i", ui.Box { w: .Hug, h: .Hug, style: ring_st }) { mut v =>
+                        v.row("sw", ui.Box { w: ui_fixed(20.0), h: ui_fixed(20.0), style: sw_st }) { mut v =>
+                            v.on_click(.EditorSetColor { color: hex_str.clone() })
+                        }
+                    }
+                }
+            }
+
+            // 3. Flat full-width white 50% multiline body editor:
+            //    NO rounded corners, 1px top/bottom dividers, pad 14/16, 14px font / 21.7px line height, min_h 140px (FEATURES.md §6.2).
+            let divider_st = v.style(ui.Style { bg: .Some(rgba_color(0x1D2735u32, 0.1)) })
+            let body_bg_st = v.style(ui.Style {
+                bg: .Some(rgba_color(0xFFFFFFu32, 0.5)),
+                radius: 0.0,
+                pad: ui.Insets.xy(16.0, 14.0),
+            })
+            let ed_font = ui_font_lh(14.0, 21.7, false)
+            let ed_text_st = v.style(ui.Style {
+                color: .Some(rgb_color(COLOR_TEXT_PRIMARY)),
+                font: ed_font,
+            })
+
+            v.col("editor-body-wrap", ui.Box { w: .Fill, h: .Fill, min_h: 142.0 }) { mut v =>
+                v.rect("div-top", ui.Box { w: .Fill, h: ui_fixed(1.0), style: divider_st })
+                v.stack("body-surface", ui.Box { w: .Fill, h: .Fill, min_h: 140.0, style: body_bg_st }) { mut v =>
+                    if s.editor.draft.content.is_empty() {
+                        let ph_st = v.style(ui.Style {
+                            color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.42)),
+                            font: ed_font,
+                            blocks_input: false,
+                        })
+                        v.text("placeholder", tr.content_placeholder, ph_st)
+                    }
+                    v.scroll("body-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.editor(
+                            "note-body",
+                            tr.content_placeholder,
+                            doc,
+                            doc_owner,
+                            ui.EditorSpec {
+                                w: .Fill,
+                                h: .Fill,
+                                font: .Some(ed_font),
+                                style: ed_text_st,
+                            },
+                            { move ch => Msg.EditorApplyDocChange { change: move ch } },
+                        )
+                    }
+                }
+                v.rect("div-bot", ui.Box { w: .Fill, h: ui_fixed(1.0), style: divider_st })
+            }
+
+            // 4. Scrollable attachments section (never squeezes footer, ATTACH-012).
+            if !s.editor.draft.attachments.is_empty() {
+                draw_editor_attachments(s, mut v)
+            }
+
+            // 5. Media toolbar: Image picker button + URL/Path input field + Add button.
+            draw_editor_media_bar(s, mut v, tr, now_ms)
+
+            // 6. Footer: left 16x16 square Pinned checkbox; right Cancel (light border) + Save (dark bg white text) (28px, gap 8px).
+            draw_editor_footer(s, mut v, tr, now_ms)
+        }
+
+        // Frameless corner resize handle [420..1000]x[520..800].
+        draw_window_resize_corner(s, mut v, .Editor, now_ms)
+
+        // Editor Image Preview overlay.
+        draw_image_preview(s, mut v, .Editor)
+
+        // Toast overlay.
+        draw_toast(s, mut v)
+    }
+}
+
+priv fn draw_editor_attachments(s: AppState, mut v: ui.View<Msg>) {
+    let img_atts = Vec.new<NoteAttachment>()
+    let file_atts = Vec.new<NoteAttachment>()
+    for a in s.editor.draft.attachments {
+        match a.kind {
+            .Image => img_atts.push(a.clone_item())
+            .File => file_atts.push(a.clone_item())
+        }
+    }
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.7)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: 7.0,
+        clip_children: true,
+    })
+    let rm_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0x1D1D1Fu32, 0.72)),
+        hover_bg: .Some(rgb_color(COLOR_DANGER)),
+        radius: 8.0,
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.76)),
+        border: .Some(rgba_color(0x1D2735u32, 0.12)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+
+    v.scroll("editor-attachments", ui.Box { w: .Fill, max_h: 112.0, gap: 6.0 }) { mut v =>
+        if !img_atts.is_empty() {
+            v.row("img-row", ui.Box { w: .Fill, h: ui_fixed(54.0), gap: 8.0 }) { mut v =>
+                for i in 0u64..img_atts.len() {
+                    let att = img_atts[i]
+                    let aid = att.id.clone()
+                    let preview_imgs = clone_attachments(img_atts)
+                    v.stack("ethumb-$i", ui.Box { w: ui_fixed(54.0), h: ui_fixed(54.0), style: thumb_st }) { mut v =>
+                        v.row("img-hit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.OpenPreview { host: .Editor, images: clone_attachments(preview_imgs), index: i })
+                            match s.image_cache.lookup(att.value) {
+                                .Some(ce) => {
+                                    if ce.editor_slot_id > 0u32 && !ce.failed {
+                                        v.image("img", ui.Size { w: 54.0, h: 54.0 }, ui.ImageId { raw: ce.editor_slot_id })
+                                    } else {
+                                        icon_view(mut v, "ph", .Image, 18.0, rgba_color(COLOR_TEXT_PRIMARY, 0.45))
+                                    }
+                                }
+                                .None => icon_view(mut v, "ph", .Image, 18.0, rgba_color(COLOR_TEXT_PRIMARY, 0.45))
+                            }
+                        }
+                        // Remove button stops propagation so it NEVER opens preview (ATTACH-009).
+                        v.row("rm-pos", ui.Box { w: .Fill, h: .Hug, justify: .End }.with_pad(ui.Insets { top: 2.0, right: 2.0, bottom: 0.0, left: 0.0 })) { mut v =>
+                            v.row("rm-btn", ui.Box { w: ui_fixed(16.0), h: ui_fixed(16.0), align: .Center, justify: .Center, style: rm_st }) { mut v =>
+                                v.on_input { move ev =>
+                                    match ev.kind {
+                                        .Down { button: .Left, .. } => ui.Reply.Send(.EditorRemoveAttachment { att_id: aid.clone() })
+                                        _ => ui.Reply.Take
+                                    }
+                                }
+                                icon_view(mut v, "x", .Close, 9.0, rgb_color(0xFFFFFFu32))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !file_atts.is_empty() {
+            let f_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.0, false) })
+            v.col("file-rows", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                for i in 0u64..file_atts.len() {
+                    let att = file_atts[i]
+                    let aid = att.id.clone()
+                    v.row("ef-$i", ui.Box { w: .Fill, h: ui_fixed(28.0), gap: 6.0, align: .Center, justify: .SpaceBetween, style: chip_st }) { mut v =>
+                        v.row("left", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                            icon_view(mut v, "ic", .File, 12.0, rgba_color(COLOR_TEXT_PRIMARY, 0.65))
+                            v.text("name", display_attachment_name(att), f_st)
+                        }
+                        v.row("rm", ui.Box { w: ui_fixed(18.0), h: ui_fixed(18.0), align: .Center, justify: .Center, style: rm_st }) { mut v =>
+                            v.on_click(.EditorRemoveAttachment { att_id: aid.clone() })
+                            icon_view(mut v, "x", .Close, 9.0, rgb_color(0xFFFFFFu32))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_editor_media_bar(s: AppState, mut v: ui.View<Msg>, tr: Strings, now_ms: i64) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.84)),
+        hover_bg: .Some(rgb_color(0xFFFFFFu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(10.0, 0.0),
+    })
+    let field_wrap_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.88)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(8.0, 0.0),
+    })
+    let field_st = v.style(ui.Style {
+        color: .Some(rgb_color(COLOR_TEXT_PRIMARY)),
+        font: ui_font(12.5, false),
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.5, false) })
+
+    v.row("media-bar", ui.Box { w: .Fill, h: ui_fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("pick-img", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+            v.on_click(.EditorPickImages { now_ms })
+            icon_view(mut v, "ic", .Image, 14.0, rgb_color(COLOR_TEXT_PRIMARY))
+            v.text("lbl", tr.add_image, lbl_st)
+        }
+        v.row("url-wrap", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, style: field_wrap_st }) { mut v =>
+            icon_view(mut v, "link", .Link, 13.0, rgba_color(COLOR_TEXT_PRIMARY, 0.52))
+            v.field(
+                "media-input",
+                tr.media_placeholder,
+                s.editor.media_input,
+                ui.FieldSpec { w: .Fill, h: ui_fixed(28.0), style: field_st },
+                { move val => Msg.EditorMediaInputChanged { value: move val } },
+            )
+            v.on_key(.Enter, ui.Mods {}, .EditorAddManualMedia { now_ms })
+        }
+        v.row("add-media", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+            v.on_click(.EditorAddManualMedia { now_ms })
+            icon_view(mut v, "ic", .Plus, 13.0, rgb_color(COLOR_TEXT_PRIMARY))
+            v.text("lbl", tr.add_media, lbl_st)
+        }
+    }
+}
+
+priv fn draw_editor_footer(s: AppState, mut v: ui.View<Msg>, tr: Strings, now_ms: i64) {
+    let chk_bg = if s.editor.draft.pinned { rgb_color(COLOR_TEXT_TITLE) } else { rgb_color(0xFFFFFFu32) }
+    let chk_st = v.style(ui.Style {
+        bg: .Some(chk_bg),
+        border: .Some(rgba_color(0x1D2735u32, 0.38)),
+        border_w: 1.0,
+        radius: 3.0,
+    })
+    let cancel_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xFFFFFFu32)),
+        hover_bg: .Some(rgb_color(0xF3F4F6u32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.16)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(14.0, 0.0),
+    })
+    let save_st = v.style(ui.Style {
+        bg: .Some(rgb_color(COLOR_TEXT_TITLE)),
+        hover_bg: .Some(rgba_color(COLOR_TEXT_TITLE, 0.82)),
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(16.0, 0.0),
+    })
+
+    v.row("editor-footer", ui.Box { w: .Fill, h: ui_fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        // Left: 16x16 square Pinned checkbox + label (FEATURES.md §6.5).
+        v.row("pin-toggle", ui.Box { w: .Hug, h: .Fill, gap: 7.0, align: .Center }) { mut v =>
+            v.on_click(.EditorTogglePinned)
+            v.row("chk", ui.Box { w: ui_fixed(16.0), h: ui_fixed(16.0), align: .Center, justify: .Center, style: chk_st }) { mut v =>
+                if s.editor.draft.pinned {
+                    icon_view(mut v, "tick", .Check, 11.0, rgb_color(0xFFFFFFu32))
+                }
+            }
+            let pl = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(13.0, false) })
+            v.text("lbl", tr.pin, pl)
+        }
+
+        // Right: Cancel (light bordered) + Save (dark bg white text), 8px gap, 28px tall.
+        v.row("footer-actions", ui.Box { w: .Hug, h: ui_fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            v.row("cancel-btn", ui.Box { w: .Hug, h: ui_fixed(28.0), align: .Center, justify: .Center, style: cancel_st }) { mut v =>
+                v.on_click(.EditorCancel)
+                let cs = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(13.0, false) })
+                v.text("lbl", tr.cancel, cs)
+            }
+            v.row("save-btn", ui.Box { w: .Hug, h: ui_fixed(28.0), align: .Center, justify: .Center, style: save_st }) { mut v =>
+                v.on_click(.EditorSave { now_ms })
+                let ss = v.style(ui.Style { color: .Some(rgb_color(0xFFFFFFu32)), font: ui_font(13.0, true) })
+                v.text("lbl", tr.save, ss)
+            }
+        }
+    }
+}

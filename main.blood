@@ -1,0 +1,59 @@
+namespace q_note
+
+// ============================================================================
+// Q Note — Pure-Blood 0.0.30 Entry Point
+// Supports desktop GUI launch, --version/-V, --help, and --screenshot.
+// ============================================================================
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let text = "q-note $APP_VERSION (pure Blood)\nUsage:\n  q-note                        Launch desktop note board\n  q-note --version | -V         Print version\n  q-note --help | -h            Show this help\n  q-note --screenshot OUT.png [--view main|editor|settings|preview|dock] [--lang zh|en] [--width W] [--height H] [--demo]\n"
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.Client.Live,
+        ui.WindowHost,
+        ui.desktop.Host.Live,
+        DarwinLocaleSys,
+        WinLocaleSys,
+        WinOsSys,
+        AutoStartHost.Live,
+        DesktopOps.Live,
+        TrayHost.Live,
+        UpdateTransport.Live,
+    } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            let cmd = args[0u64]
+            if cmd == "--version" || cmd == "-V" {
+                std.sys.Stdio.write_out("q-note $APP_VERSION\n") ?? ()
+                return 0u8
+            }
+            if cmd == "--help" || cmd == "-h" {
+                print_usage()
+                return 0u8
+            }
+            if cmd == "--screenshot" {
+                let sys_lang = detect_system_language()
+                return run_headless_screenshot(args, sys_lang)
+            }
+            std.sys.Stdio.write_err_bytes("q-note: unknown argument '$cmd' (try --help)\n") ?? ()
+            return 2u8
+        }
+
+        let sys_lang = detect_system_language()
+        let db_path = resolve_database_path() catch {
+            _ => {
+                std.sys.Stdio.write_err_bytes("q-note: failed to resolve data directory\n") ?? ()
+                return 1u8
+            }
+        }
+        let legacy = legacy_database_candidates()
+        run_desktop_app(db_path, legacy, sys_lang)
+    }
+}

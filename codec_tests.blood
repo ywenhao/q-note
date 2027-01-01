@@ -1,0 +1,146 @@
+namespace q_note
+
+// ============================================================================
+// Codec Tests: Import Validation Matrix, Export Round-Trip, Settings, Drafts
+// Maps to docs/TEST_CASES.md: IMPORT-002..008, EXPORT-001..005, DRAFT-006..007.
+// ============================================================================
+
+test "IMPORT-002..008: exact import JSON validation matrix and old/new compatibility" {
+    // IMPORT-002/003: malformed JSON and non-object roots rejected.
+    assert (try parse_import_payload("{broken", .Zh, 1000i64)) is .Err(_)
+    assert (try parse_import_payload("[]", .Zh, 1000i64)) is .Err(_)
+    assert (try parse_import_payload("\"hello\"", .Zh, 1000i64)) is .Err(_)
+    assert (try parse_import_payload("123", .Zh, 1000i64)) is .Err(_)
+    assert (try parse_import_payload("null", .Zh, 1000i64)) is .Err(_)
+
+    // IMPORT-003: object with missing/non-array/empty notes yields empty list + compatible default settings.
+    let d_missing = parse_import_payload("{}", .Zh, 1000i64) catch { _ => { assert false; return } }
+    assert d_missing.notes.is_empty() && d_missing.settings.language == .Zh
+
+    let d_bad_notes = parse_import_payload("{\"notes\":\"bad\"}", .En, 1000i64) catch { _ => { assert false; return } }
+    assert d_bad_notes.notes.is_empty() && d_bad_notes.settings.language == .En
+
+    let d_empty = parse_import_payload("{\"notes\":[]}", .Zh, 1000i64) catch { _ => { assert false; return } }
+    assert d_empty.notes.is_empty()
+
+    // IMPORT-004 & IMPORT-005: mixed valid/invalid entries + missing fields matrix.
+    let mixed = "{\"notes\":[{\"id\":\"ok-1\",\"content\":\"valid\",\"color\":\"#d0ebff\",\"pinned\":1,\"createdAt\":100,\"updatedAt\":200,\"textHeight\":88,\"attachments\":[{\"value\":\"https://x.test/a.png\"},null,7,{\"name\":\"no-val\"}]},null,7,\"bad\",{}]}"
+    let parsed_mix = parse_import_payload(mixed, .Zh, 5000i64) catch { _ => { assert false; return } }
+    assert parsed_mix.notes.len() == 2u64
+    assert parsed_mix.notes[0u64].id == "ok-1"
+    assert parsed_mix.notes[0u64].pinned
+    assert parsed_mix.notes[0u64].text_height == .Some(88i64)
+    assert parsed_mix.notes[0u64].attachments.len() == 1u64
+    assert parsed_mix.notes[0u64].attachments[0u64].kind == .Image
+    assert parsed_mix.notes[0u64].attachments[0u64].source == .Url
+    // Second normalized object filled defaults (empty content, #fff9db, pinned=false, T0=5000).
+    assert !parsed_mix.notes[1u64].id.is_empty()
+    assert parsed_mix.notes[1u64].content == ""
+    assert parsed_mix.notes[1u64].color == DEFAULT_NOTE_COLOR
+    assert !parsed_mix.notes[1u64].pinned
+    assert parsed_mix.notes[1u64].updated_at == 5000i64
+}
+
+test "EXPORT-001..005: full AppData export and lossless import round-trip" {
+    let data = AppData {
+        notes: [
+            Note {
+                id: "n-1",
+                content: "Line 1\nLine 2 \"quoted\" \\ 中文",
+                color: "#d0ebff",
+                pinned: true,
+                sort_order: 0i64,
+                text_height: .Some(88i64),
+                attachments: [
+                    NoteAttachment {
+                        id: "a-1",
+                        kind: .Image,
+                        source: .Data,
+                        value: "data:image/png;base64,iVBORw0=",
+                        name: .Some("shot.png"),
+                        created_at: 500i64,
+                    },
+                    NoteAttachment {
+                        id: "a-2",
+                        kind: .File,
+                        source: .Path,
+                        value: "/home/dev/spec.pdf",
+                        name: .Some("spec.pdf"),
+                        created_at: 501i64,
+                    },
+                ],
+                created_at: 1000i64,
+                updated_at: 2000i64,
+            },
+        ],
+        settings: AppSettings {
+            language: .En,
+            always_on_top: false,
+            auto_start: true,
+            docked: true,
+            window: .Some(WindowState { width: 420i64, height: 610i64, x: 50i64, y: 60i64 }),
+        },
+    }
+
+    let json = encode_export_payload_json(data, 1_798_797_600_000i64)
+    assert json.contains("2027-01-01T10:00:00.000Z")
+    assert json.contains("\"exportedAt\"")
+    assert json.contains("\"language\"")
+
+    let round = parse_import_payload(json, .Zh, 3000i64) catch {
+        _ => { assert false; return }
+    }
+    assert round.notes.len() == 1u64
+    assert round.notes[0u64].id == "n-1"
+    assert round.notes[0u64].content == "Line 1\nLine 2 \"quoted\" \\ 中文"
+    assert round.notes[0u64].text_height == .Some(88i64)
+    assert round.notes[0u64].attachments.len() == 2u64
+    assert round.notes[0u64].attachments[0u64].kind == .Image
+    assert round.notes[0u64].attachments[1u64].kind == .File
+    assert round.settings.language == .En
+    assert !round.settings.always_on_top
+    assert round.settings.docked
+    assert round.settings.window == .Some(WindowState { width: 420i64, height: 610i64, x: 50i64, y: 60i64 })
+}
+
+test "DRAFT-001..007: dirty detection and strict pending update draft validation" {
+    // Clean create draft is not dirty; typing makes it dirty.
+    let d_new = create_note_draft(.None)
+    assert !is_editor_draft_dirty(d_new, .None)
+    assert create_pending_update_draft(d_new, .None, 100i64, true).is_none()
+
+    let d_dirty = d_new.clone_draft()
+    d_dirty.content = "unsaved note"
+    assert is_editor_draft_dirty(d_dirty, .None)
+    let .Some(pending_create) = create_pending_update_draft(d_dirty, .None, 100i64, true) else {
+        assert false; return
+    }
+    let encoded = encode_pending_update_draft_json(pending_create)
+    let .Some(parsed) = parse_pending_update_draft(encoded) else {
+        assert false; return
+    }
+    assert parsed.note_id.is_none()
+    assert parsed.draft.content == "unsaved note"
+
+    // Strict parser rejects malformed / incomplete drafts (DRAFT-006/007).
+    assert parse_pending_update_draft("not json").is_none()
+    assert parse_pending_update_draft("{}").is_none()
+    assert parse_pending_update_draft("{\"noteId\":123,\"savedAt\":1,\"draft\":{\"content\":\"x\",\"color\":\"#fff9db\",\"pinned\":false,\"attachments\":[]}}").is_none()
+    assert parse_pending_update_draft("{\"noteId\":null,\"savedAt\":\"bad\",\"draft\":{\"content\":\"x\",\"color\":\"#fff9db\",\"pinned\":false,\"attachments\":[]}}").is_none()
+    assert parse_pending_update_draft("{\"noteId\":null,\"savedAt\":1,\"draft\":{\"content\":\"x\",\"color\":\"#fff9db\",\"pinned\":\"true\",\"attachments\":[]}}").is_none()
+}
+
+test "SETTINGS: lenient stored settings parser preserves valid fields" {
+    let s1 = parse_stored_settings("{\"language\":\"en\",\"alwaysOnTop\":false,\"docked\":true,\"window\":{\"width\":360,\"height\":520,\"x\":10,\"y\":20}}", .Zh)
+    assert s1.language == .En
+    assert !s1.always_on_top
+    assert s1.docked
+    assert s1.window == .Some(WindowState { width: 360i64, height: 520i64, x: 10i64, y: 20i64 })
+
+    // Invalid JSON falls back safely to defaults with system language (alwaysOnTop defaults to false per §14.1).
+    let s_bad = parse_stored_settings("corrupt!", .Zh)
+    assert s_bad.language == .Zh
+    assert !s_bad.always_on_top
+    assert !s_bad.docked
+    assert s_bad.window.is_none()
+}

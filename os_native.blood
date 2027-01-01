@@ -1,0 +1,911 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood OS Integration Services (Autostart, Desktop Dialogs/Clipboard/URL,
+// System Tray, Windows Dock Clip Region) with .Live and .Memory test layers.
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum OsError {
+    Failed { message: str }
+    Unsupported { feature: str }
+}
+
+// --- Windows Registry & GDI Region FFI (standard OS libraries only, zero C files) ---
+
+const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+const KEY_READ: u32 = 0x20019u32
+const KEY_SET_VALUE: u32 = 0x0002u32
+const REG_SZ: u32 = 1u32
+const ERROR_SUCCESS: i32 = 0i32
+const ERROR_FILE_NOT_FOUND: i32 = 2i32
+
+@target(os: "windows")
+pub extern service WinOsSys {
+    fn reg_open_key(
+        hkey: u64,
+        @ptr subkey: [u16],
+        options: u32,
+        sam: u32,
+        @ptr mut out_key: [u64],
+    ) -> i32 = "RegOpenKeyExW"
+    fn reg_query_value(
+        hkey: u64,
+        @ptr name: [u16],
+        reserved: u64,
+        @ptr mut val_type: [u32],
+        @ptr mut data: [u8],
+        @ptr mut data_len: [u32],
+    ) -> i32 = "RegQueryValueExW"
+    fn reg_set_value(
+        hkey: u64,
+        @ptr name: [u16],
+        reserved: u32,
+        val_type: u32,
+        @ptr data: [u8],
+        data_len: u32,
+    ) -> i32 = "RegSetValueExW"
+    fn reg_delete_value(
+        hkey: u64,
+        @ptr name: [u16],
+    ) -> i32 = "RegDeleteValueW"
+    fn reg_close_key(hkey: u64) -> i32 = "RegCloseKey"
+    fn get_module_file_name(
+        module: u64,
+        @ptr mut buf: [u16],
+        cap: u32,
+    ) -> u32 = "GetModuleFileNameW"
+    fn create_rect_rgn(left: i32, top: i32, right: i32, bottom: i32) -> u64 = "CreateRectRgn"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn set_window_rgn(hwnd: u64, rgn: u64, redraw: i32) -> i32 = "SetWindowRgn"
+}
+
+priv fn utf8_to_utf16_nul(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1u64)
+    let at = 0u64
+    let n = s.len()
+    while at < n {
+        let d = std.text.decode_char(s, at)
+        if d.len == 0u64 { break }
+        let cp: u32 = d.c
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            out.push((0xD800u32 | (adj >> 10u32)).to_u16())
+            out.push((0xDC00u32 | (adj & 0x3FFu32)).to_u16())
+        }
+        at += d.len
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn utf16_to_utf8(units: [u16]) -> str {
+    let out = ""
+    let i = 0u64
+    while i < units.len {
+        let u = units[i]
+        if u == 0u16 { break }
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, u.to_u32())
+        i += 1u64
+    }
+    out
+}
+
+priv fn utf16_as_le_bytes(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(units.len * 2u64)
+    for i in 0u64..units.len {
+        let u = units[i]
+        out.push((u & 0xFFu16).to_u8())
+        out.push(((u >> 8u16) & 0xFFu16).to_u8())
+    }
+    out
+}
+
+pub fn current_executable_path() -> str needs { std.sys.Env, std.sys.Fs, WinOsSys } {
+    if std.os.target() is .Windows {
+        let buf = Vec.filled<u16>(1024u64, 0u16)
+        let n = WinOsSys.get_module_file_name(0u64, mut buf.items.slice_mut(0u64, 1024u64), 1024u32)
+        if n > 0u32 && n < 1024u32 {
+            return utf16_to_utf8(buf.view_of()[0u64..n.to_u64()])
+        }
+    }
+    if std.os.argv0_bytes() is .Some(raw) {
+        let s = raw.to_str() ?? ""
+        if !s.is_empty() {
+            return std.sys.Fs.resolve(s) ?? s
+        }
+    }
+    APP_BIN
+}
+
+// Applies or clears a Windows GDI clip region on a native HWND (DOCK-008).
+pub fn apply_win_dock_clip(hwnd: u64, clip: Option<ClipRegion>) -> bool needs { WinOsSys } {
+    if !(std.os.target() is .Windows) || hwnd == 0u64 {
+        return false
+    }
+    match clip {
+        .None => WinOsSys.set_window_rgn(hwnd, 0u64, 1i32) != 0i32
+        .Some(r) => {
+            if r.left < 0i32 || r.top < 0i32 || r.right <= r.left || r.bottom <= r.top {
+                return false
+            }
+            let rgn = WinOsSys.create_rect_rgn(r.left, r.top, r.right, r.bottom)
+            if rgn == 0u64 { return false }
+            if WinOsSys.set_window_rgn(hwnd, rgn, 1i32) == 0i32 {
+                let _ = WinOsSys.delete_object(rgn)
+                return false
+            }
+            true
+        }
+    }
+}
+
+// ============================================================================
+// 1. AutoStartHost Service (SETTINGS-002, SETTINGS-003, SETTINGS-004, IMPORT-010)
+// ============================================================================
+
+pub service AutoStartHost {
+    fn is_enabled() -> bool fails { OsError }
+    fn set_enabled(enabled: bool) fails { OsError }
+}
+
+pub service MemoryAutoStartCtrl {
+    fn set_system_state(enabled: bool)
+    fn get_system_state() -> bool
+    fn set_fail_query(fail_on: bool)
+    fn set_fail_write(fail_on: bool)
+    fn write_attempts() -> u64
+}
+
+@derive(Copy)
+priv struct MemAutoStartState {
+    enabled: bool = false
+    fail_query: bool = false
+    fail_write: bool = false
+    writes: u64 = 0u64
+}
+
+priv fn linux_autostart_path() -> Option<str> needs { std.sys.Env } {
+    let cfg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return .None
+        std.path.join(home, ".config")
+    }
+    .Some(std.path.join(std.path.join(cfg, "autostart"), "${APP_ID}.desktop"))
+}
+
+priv fn macos_autostart_path() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? return .None
+    let agents = std.path.join(std.path.join(home, "Library"), "LaunchAgents")
+    .Some(std.path.join(agents, "${APP_ID}.plist"))
+}
+
+priv fn linux_autostart_desktop_content(exe_path: str) -> str {
+    let lines: Vec<str> = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.0",
+        "Name=Q Note",
+        "Comment=Compact desktop note board",
+        "Exec=\"$exe_path\"",
+        "X-GNOME-Autostart-enabled=true",
+        "Terminal=false",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn macos_launch_agent_plist(exe_path: str) -> str {
+    let lines: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "    <key>Label</key>",
+        "    <string>$APP_ID</string>",
+        "    <key>ProgramArguments</key>",
+        "    <array>",
+        "        <string>$exe_path</string>",
+        "    </array>",
+        "    <key>RunAtLoad</key>",
+        "    <true/>",
+        "</dict>",
+        "</plist>",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn win_reg_run_path() -> str {
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+}
+
+pub layer AutoStartHost.Live: AutoStartHost needs { std.sys.Env, std.sys.Fs, WinOsSys } {
+    fn is_enabled() -> bool fails { OsError } {
+        if std.os.target() is .Windows {
+            let subkey = utf8_to_utf16_nul(win_reg_run_path())
+            let val_name = utf8_to_utf16_nul(APP_NAME)
+            let hkey_buf: [u64; 1] = [0u64]
+            let rc = WinOsSys.reg_open_key(HKEY_CURRENT_USER, subkey.view_of(), 0u32, KEY_READ, mut hkey_buf)
+            if rc != ERROR_SUCCESS {
+                if rc == ERROR_FILE_NOT_FOUND { return false }
+                fail OsError.Failed { message: "RegOpenKeyExW failed ($rc)" }
+            }
+            let hkey = hkey_buf[0u64]
+            defer { let _ = WinOsSys.reg_close_key(hkey) }
+            let ty: [u32; 1] = [0u32]
+            let sz: [u32; 1] = [0u32]
+            let dummy: [u8; 4] = [0u8; 4]
+            let qrc = WinOsSys.reg_query_value(hkey, val_name.view_of(), 0u64, mut ty, mut dummy, mut sz)
+            return qrc == ERROR_SUCCESS || qrc == 234i32
+        }
+        let path_opt = if std.os.target() is .MacOs {
+            macos_autostart_path()
+        } else {
+            linux_autostart_path()
+        }
+        let .Some(path) = path_opt else {
+            fail OsError.Failed { message: "Unable to resolve autostart directory" }
+        }
+        std.sys.Fs.exists(path) catch {
+            std.sys.IoError { kind, path: p } => fail OsError.Failed { message: "$p: ${kind.message()}" }
+        }
+    }
+
+    fn set_enabled(enabled: bool) fails { OsError } {
+        let exe = current_executable_path()
+        if std.os.target() is .Windows {
+            let subkey = utf8_to_utf16_nul(win_reg_run_path())
+            let val_name = utf8_to_utf16_nul(APP_NAME)
+            let hkey_buf: [u64; 1] = [0u64]
+            let rc = WinOsSys.reg_open_key(HKEY_CURRENT_USER, subkey.view_of(), 0u32, KEY_SET_VALUE, mut hkey_buf)
+            if rc != ERROR_SUCCESS {
+                fail OsError.Failed { message: "RegOpenKeyExW write failed ($rc)" }
+            }
+            let hkey = hkey_buf[0u64]
+            defer { let _ = WinOsSys.reg_close_key(hkey) }
+            if enabled {
+                let cmd = "\"$exe\""
+                let wval = utf8_to_utf16_nul(cmd)
+                let bytes = utf16_as_le_bytes(wval.view_of())
+                let src = WinOsSys.reg_set_value(
+                    hkey,
+                    val_name.view_of(),
+                    0u32,
+                    REG_SZ,
+                    bytes.view_of(),
+                    bytes.len().to_u32(),
+                )
+                if src != ERROR_SUCCESS {
+                    fail OsError.Failed { message: "RegSetValueExW failed ($src)" }
+                }
+            } else {
+                let drc = WinOsSys.reg_delete_value(hkey, val_name.view_of())
+                if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
+                    fail OsError.Failed { message: "RegDeleteValueW failed ($drc)" }
+                }
+            }
+            return
+        }
+        let path_opt = if std.os.target() is .MacOs {
+            macos_autostart_path()
+        } else {
+            linux_autostart_path()
+        }
+        let .Some(path) = path_opt else {
+            fail OsError.Failed { message: "Unable to resolve autostart directory" }
+        }
+        if enabled {
+            let parent_dir = std.path.parent(path) ?? ""
+            if !parent_dir.is_empty() {
+                std.sys.Fs.make_dir_all(parent_dir) catch {
+                    std.sys.IoError { kind, path: p } => fail OsError.Failed { message: "$p: ${kind.message()}" }
+                }
+            }
+            let content = if std.os.target() is .MacOs {
+                macos_launch_agent_plist(exe)
+            } else {
+                linux_autostart_desktop_content(exe)
+            }
+            std.sys.write_text(path, content) catch {
+                std.sys.IoError { kind, path: p } => fail OsError.Failed { message: "$p: ${kind.message()}" }
+            }
+        } else {
+            if std.sys.Fs.exists(path) ?? false {
+                std.sys.Fs.remove(path) catch {
+                    std.sys.IoError { kind, path: p } => fail OsError.Failed { message: "$p: ${kind.message()}" }
+                }
+            }
+        }
+    }
+}
+
+pub layer AutoStartHost.Memory: AutoStartHost, MemoryAutoStartCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemAutoStartState>> =
+        std.sync.Shared.new_mutex(MemAutoStartState {})
+
+    fn is_enabled() -> bool fails { OsError } {
+        let (bad, val) = state.with_mutex { mut st => (st.fail_query, st.enabled) }
+        if bad { fail OsError.Failed { message: "Injected autostart query error" } }
+        val
+    }
+
+    fn set_enabled(next: bool) fails { OsError } {
+        let bad = state.with_mutex { mut st =>
+            st.writes += 1u64
+            if st.fail_write {
+                true
+            } else {
+                st.enabled = next
+                false
+            }
+        }
+        if bad { fail OsError.Failed { message: "Injected autostart write error" } }
+    }
+
+    fn set_system_state(next: bool) {
+        state.with_mutex { mut st => st.enabled = next }
+    }
+    fn get_system_state() -> bool {
+        state.with_mutex { mut st => st.enabled }
+    }
+    fn set_fail_query(v: bool) {
+        state.with_mutex { mut st => st.fail_query = v }
+    }
+    fn set_fail_write(v: bool) {
+        state.with_mutex { mut st => st.fail_write = v }
+    }
+    fn write_attempts() -> u64 {
+        state.with_mutex { mut st => st.writes }
+    }
+}
+
+// ============================================================================
+// 2. DesktopOps Service (File Dialogs, Open URL, Clipboard Text & PNG)
+// ============================================================================
+
+pub service DesktopOps {
+    fn pick_images(title: str) -> Option<Vec<str>> fails { OsError }
+    fn pick_import_json(title: str) -> Option<str> fails { OsError }
+    fn pick_export_json(title: str, default_name: str) -> Option<str> fails { OsError }
+    fn open_url(url: str) fails { OsError }
+    fn clipboard_write_text(text: str) fails { OsError }
+    fn clipboard_read_text() -> Option<str> fails { OsError }
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { OsError }
+}
+
+pub service MemoryDesktopOpsCtrl {
+    fn set_clipboard_text(text: str)
+    fn get_clipboard_text() -> str
+    fn set_clipboard_png(png: Option<Vec<u8>>)
+    fn set_fail_clipboard(fail_on: bool)
+    fn set_next_images(paths: Option<Vec<str>>)
+    fn set_next_import_path(path: Option<str>)
+    fn set_next_export_path(path: Option<str>)
+    fn set_fail_open_url(fail_on: bool)
+    fn opened_urls() -> Vec<str>
+    fn last_export_default_name() -> str
+}
+
+priv struct MemDesktopOpsState {
+    clip_text: str = ""
+    clip_png: Option<Vec<u8>> = .None
+    fail_clip: bool = false
+    next_images: Option<Vec<str>> = .None
+    next_import: Option<str> = .None
+    next_export: Option<str> = .None
+    fail_url: bool = false
+    urls: Vec<str> = []
+    last_export_default: str = ""
+}
+
+priv fn linux_pick_files(title: str, multiple: bool, filter_kdialog: str, filter_zenity: str) -> Option<Vec<str>>
+    needs { std.sys.Process } fails { OsError } {
+    for prog in ["kdialog", "zenity"] {
+        let cmd = std.sys.command(prog)
+        if prog == "kdialog" {
+            std.sys.arg(mut cmd, "--title")
+            std.sys.arg(mut cmd, title)
+            if multiple {
+                std.sys.arg(mut cmd, "--multiple")
+                std.sys.arg(mut cmd, "--separate-output")
+            }
+            std.sys.arg(mut cmd, "--getopenfilename")
+            std.sys.arg(mut cmd, ".")
+            if !filter_kdialog.is_empty() {
+                std.sys.arg(mut cmd, filter_kdialog)
+            }
+        } else {
+            std.sys.arg(mut cmd, "--file-selection")
+            std.sys.arg(mut cmd, "--title=$title")
+            if multiple {
+                std.sys.arg(mut cmd, "--multiple")
+                std.sys.arg(mut cmd, "--separator=\n")
+            }
+            if !filter_zenity.is_empty() {
+                std.sys.arg(mut cmd, "--file-filter=$filter_zenity")
+            }
+        }
+        let out = std.sys.Process.run_status(cmd) ?? continue
+        if out.status is .Code { code: 1 } { return .None }
+        if !(out.status is .Code { code: 0 }) { continue }
+        let paths = Vec.new<str>()
+        for line in out.stdout.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() { paths.push(trimmed) }
+        }
+        return if paths.is_empty() { .None } else { .Some(paths) }
+    }
+    fail OsError.Unsupported { feature: "Install kdialog or zenity to pick files" }
+}
+
+priv fn linux_save_file(title: str, default_name: str) -> Option<str>
+    needs { std.sys.Process } fails { OsError } {
+    for prog in ["kdialog", "zenity"] {
+        let cmd = std.sys.command(prog)
+        if prog == "kdialog" {
+            std.sys.arg(mut cmd, "--title")
+            std.sys.arg(mut cmd, title)
+            std.sys.arg(mut cmd, "--getsavefilename")
+            std.sys.arg(mut cmd, default_name)
+            std.sys.arg(mut cmd, "*.json|JSON files")
+        } else {
+            std.sys.arg(mut cmd, "--file-selection")
+            std.sys.arg(mut cmd, "--save")
+            std.sys.arg(mut cmd, "--confirm-overwrite")
+            std.sys.arg(mut cmd, "--title=$title")
+            std.sys.arg(mut cmd, "--filename=$default_name")
+        }
+        let out = std.sys.Process.run_status(cmd) ?? continue
+        if out.status is .Code { code: 1 } { return .None }
+        if !(out.status is .Code { code: 0 }) { continue }
+        let picked = out.stdout.trim()
+        return if picked.is_empty() { .None } else { .Some(picked) }
+    }
+    fail OsError.Unsupported { feature: "Install kdialog or zenity to save files" }
+}
+
+priv fn linux_open_url(url: str) needs { std.sys.Process } fails { OsError } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, url)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }) catch {
+        std.sys.IoError { kind, path } => fail OsError.Failed { message: "$path: ${kind.message()}" }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok { .. } => {}
+        .Err { error: std.sys.IoDetachError { child, error } } => {
+            std.sys.IoChild.abort(move child)
+            fail OsError.Failed { message: error.kind.message() }
+        }
+    }
+}
+
+priv fn linux_clipboard_write(text: str) needs { std.sys.Process } fails { OsError } {
+    // Primary: wl-copy accepts text directly via `--`.
+    let wl = std.sys.command("wl-copy")
+    wl.args = ["--", text.clone()]
+    wl.stdout = .Null
+    wl.stderr = .Null
+    if (try std.sys.Process.run_status(wl)) is .Ok(out) {
+        if out.status is .Code { code: 0 } { return }
+    }
+    // Fallback: pipe stdin to xclip or xsel via spawn_io.
+    let fallbacks: Vec<(str, Vec<str>)> = [
+        ("xclip", ["-selection", "clipboard"]),
+        ("xsel", ["--clipboard", "--input"]),
+    ]
+    for (prog, args) in fallbacks {
+        let cmd = std.sys.command(prog)
+        cmd.args = args.clone()
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }) ?? continue
+        let data = std.bytes.of_str(text)
+        let wrote = (try child.write_all(data.view_of())).is_ok()
+        child.close_stdin()
+        let res = std.sys.IoChild.wait(move child) ?? continue
+        if wrote && (res is .Code { code: 0 }) { return }
+    }
+    fail OsError.Failed { message: "No Linux clipboard tool available" }
+}
+
+priv fn linux_clipboard_read_text() -> Option<str> needs { std.sys.Process } {
+    let programs: Vec<(str, Vec<str>)> = [
+        ("wl-paste", ["--no-newline"]),
+        ("xclip", ["-selection", "clipboard", "-o"]),
+        ("xsel", ["--clipboard", "--output"]),
+    ]
+    for (prog, args) in programs {
+        let cmd = std.sys.command(prog)
+        cmd.args = args.clone()
+        let res = std.sys.Process.run_status(cmd) ?? continue
+        if res.status is .Code { code: 0 } {
+            return .Some(res.stdout)
+        }
+    }
+    .None
+}
+
+priv fn linux_clipboard_read_png() -> Option<Vec<u8>> needs { std.sys.Process } {
+    let programs: Vec<(str, Vec<str>)> = [
+        ("wl-paste", ["--type", "image/png"]),
+        ("xclip", ["-selection", "clipboard", "-t", "image/png", "-o"]),
+    ]
+    for (prog, args) in programs {
+        let cmd = std.sys.command(prog)
+        cmd.args = args.clone()
+        let res = std.sys.Process.run_status(cmd) ?? continue
+        if res.status is .Code { code: 0 } {
+            let bytes = std.bytes.of_str(res.stdout)
+            if bytes.len() >= 8u64 && bytes[0u64] == 137u8 && bytes[1u64] == 80u8 {
+                return .Some(bytes)
+            }
+        }
+    }
+    .None
+}
+
+pub layer DesktopOps.Live: DesktopOps needs { std.sys.Process, ui.desktop.Host } {
+    fn pick_images(title: str) -> Option<Vec<str>> fails { OsError } {
+        if std.os.target() is .Linux {
+            return linux_pick_files(
+                title,
+                true,
+                "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg|Images",
+                "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg",
+            )?
+        }
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some(title.clone()),
+            can_choose_files: true,
+            can_choose_directories: false,
+            allows_multiple: true,
+            allowed_extensions: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"],
+        }
+        ui.desktop.open_files(opts) catch {
+            e => fail OsError.Failed { message: "$e" }
+        }
+    }
+
+    fn pick_import_json(title: str) -> Option<str> fails { OsError } {
+        if std.os.target() is .Linux {
+            let picked = linux_pick_files(title, false, "*.json|JSON files", "*.json")?
+            return match picked {
+                .Some(list) => if list.is_empty() { .None } else { .Some(list[0u64].clone()) }
+                .None => .None
+            }
+        }
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some(title.clone()),
+            can_choose_files: true,
+            can_choose_directories: false,
+            allows_multiple: false,
+            allowed_extensions: ["json"],
+        }
+        let res = ui.desktop.open_files(opts) catch {
+            e => fail OsError.Failed { message: "$e" }
+        }
+        match res {
+            .Some(list) => if list.is_empty() { .None } else { .Some(list[0u64].clone()) }
+            .None => .None
+        }
+    }
+
+    fn pick_export_json(title: str, default_name: str) -> Option<str> fails { OsError } {
+        if std.os.target() is .Linux {
+            return linux_save_file(title, default_name)?
+        }
+        let opts = ui.desktop.SaveFileOptions {
+            title: .Some(title.clone()),
+            default_name: .Some(default_name.clone()),
+            allowed_extensions: ["json"],
+        }
+        ui.desktop.save_file(opts) catch {
+            e => fail OsError.Failed { message: "$e" }
+        }
+    }
+
+    fn open_url(url: str) fails { OsError } {
+        if std.os.target() is .Linux {
+            linux_open_url(url)?
+            return
+        }
+        ui.desktop.open_url(url) catch {
+            e => fail OsError.Failed { message: "$e" }
+        }
+    }
+
+    fn clipboard_write_text(text: str) fails { OsError } {
+        if std.os.target() is .Linux {
+            linux_clipboard_write(text)?
+            return
+        }
+        let _ = text
+    }
+
+    fn clipboard_read_text() -> Option<str> fails { OsError } {
+        if std.os.target() is .Linux {
+            return linux_clipboard_read_text()
+        }
+        .None
+    }
+
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { OsError } {
+        if std.os.target() is .Linux {
+            return linux_clipboard_read_png()
+        }
+        ui.desktop.clipboard_read_png() catch {
+            e => fail OsError.Failed { message: "$e" }
+        }
+    }
+}
+
+pub layer DesktopOps.Memory: DesktopOps, MemoryDesktopOpsCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemDesktopOpsState>> =
+        std.sync.Shared.new_mutex(MemDesktopOpsState {})
+
+    fn pick_images(_title: str) -> Option<Vec<str>> fails { OsError } {
+        state.with_mutex { mut st =>
+            match st.next_images {
+                .Some(list) => {
+                    let copy = Vec.with_capacity<str>(list.len())
+                    for s in list { copy.push(s.clone()) }
+                    .Some(copy)
+                }
+                .None => .None
+            }
+        }
+    }
+
+    fn pick_import_json(_title: str) -> Option<str> fails { OsError } {
+        state.with_mutex { mut st =>
+            match st.next_import {
+                .Some(p) => .Some(p.clone())
+                .None => .None
+            }
+        }
+    }
+
+    fn pick_export_json(_title: str, default_name: str) -> Option<str> fails { OsError } {
+        state.with_mutex { mut st =>
+            st.last_export_default = default_name.clone()
+            match st.next_export {
+                .Some(p) => .Some(p.clone())
+                .None => .None
+            }
+        }
+    }
+
+    fn open_url(url: str) fails { OsError } {
+        let bad = state.with_mutex { mut st =>
+            if st.fail_url {
+                true
+            } else {
+                st.urls.push(url.clone())
+                false
+            }
+        }
+        if bad { fail OsError.Failed { message: "Injected open_url failure" } }
+    }
+
+    fn clipboard_write_text(text: str) fails { OsError } {
+        let bad = state.with_mutex { mut st =>
+            if st.fail_clip {
+                true
+            } else {
+                st.clip_text = text.clone()
+                false
+            }
+        }
+        if bad { fail OsError.Failed { message: "Injected clipboard write failure" } }
+    }
+
+    fn clipboard_read_text() -> Option<str> fails { OsError } {
+        let (bad, val) = state.with_mutex { mut st =>
+            let txt: Option<str> = if st.clip_text.is_empty() {
+                Option<str>.None
+            } else {
+                Option<str>.Some(st.clip_text.clone())
+            }
+            (st.fail_clip, txt)
+        }
+        if bad { fail OsError.Failed { message: "Injected clipboard read failure" } }
+        val
+    }
+
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { OsError } {
+        let (bad, val) = state.with_mutex { mut st =>
+            let v: Option<Vec<u8>> = match st.clip_png {
+                .Some(b) => .Some(b.clone())
+                .None => .None
+            }
+            (st.fail_clip, v)
+        }
+        if bad { fail OsError.Failed { message: "Injected clipboard png failure" } }
+        val
+    }
+
+    fn set_clipboard_text(text: str) { state.with_mutex { mut st => st.clip_text = text.clone() } }
+    fn get_clipboard_text() -> str { state.with_mutex { mut st => st.clip_text.clone() } }
+    fn set_clipboard_png(png: Option<Vec<u8>>) {
+        let copy: Option<Vec<u8>> = match png {
+            .Some(b) => .Some(b.clone())
+            .None => .None
+        }
+        state.with_mutex { mut st => st.clip_png = move copy }
+    }
+    fn set_fail_clipboard(v: bool) { state.with_mutex { mut st => st.fail_clip = v } }
+    fn set_next_images(paths: Option<Vec<str>>) {
+        let copy: Option<Vec<str>> = match paths {
+            .Some(list) => {
+                let out = Vec.with_capacity<str>(list.len())
+                for s in list { out.push(s.clone()) }
+                .Some(out)
+            }
+            .None => .None
+        }
+        state.with_mutex { mut st => st.next_images = move copy }
+    }
+    fn set_next_import_path(path: Option<str>) {
+        let copy: Option<str> = match path {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        state.with_mutex { mut st => st.next_import = move copy }
+    }
+    fn set_next_export_path(path: Option<str>) {
+        let copy: Option<str> = match path {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        state.with_mutex { mut st => st.next_export = move copy }
+    }
+    fn set_fail_open_url(v: bool) { state.with_mutex { mut st => st.fail_url = v } }
+    fn opened_urls() -> Vec<str> {
+        state.with_mutex { mut st =>
+            let out = Vec.with_capacity<str>(st.urls.len())
+            for u in st.urls { out.push(u.clone()) }
+            out
+        }
+    }
+    fn last_export_default_name() -> str { state.with_mutex { mut st => st.last_export_default.clone() } }
+}
+
+// ============================================================================
+// 3. TrayHost Service (TRAY-001..007)
+// Shared menu order: Topmost, Switch Language, Toggle Floating Ball / Main,
+// Separator, Quit. Status text updates live with language/topmost/dock state.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TrayAction {
+    LeftClick
+    ToggleTopmost
+    ToggleLanguage
+    ToggleDock
+    Quit
+}
+
+pub service TrayHost {
+    fn sync_menu(labels: SharedMenuLabels, always_on_top: bool)
+    fn poll_action() -> Option<TrayAction>
+    fn is_resident() -> bool
+    fn shutdown()
+}
+
+pub service MemoryTrayCtrl {
+    fn push_action(act: TrayAction)
+    fn current_labels() -> SharedMenuLabels
+    fn current_checked() -> bool
+    fn update_count() -> u64
+    fn is_shutdown() -> bool
+}
+
+priv struct TrayStateData {
+    active: bool = true
+    labels: SharedMenuLabels = shared_menu_labels(.En, false, false)
+    checked: bool = false
+    queue: Vec<TrayAction> = []
+    updates: u64 = 0u64
+}
+
+pub layer TrayHost.Live: TrayHost {
+    let state: std.sync.Shared<std.sync.Mutex<TrayStateData>> =
+        std.sync.Shared.new_mutex(TrayStateData {})
+
+    fn sync_menu(next_labels: SharedMenuLabels, always_on_top: bool) {
+        let copy = SharedMenuLabels {
+            topmost: next_labels.topmost.clone(),
+            switch_language: next_labels.switch_language.clone(),
+            toggle_dock: next_labels.toggle_dock.clone(),
+            quit: next_labels.quit.clone(),
+        }
+        state.with_mutex { mut st =>
+            st.labels = move copy
+            st.checked = always_on_top
+            st.updates += 1u64
+        }
+    }
+
+    fn poll_action() -> Option<TrayAction> {
+        .None
+    }
+
+    fn is_resident() -> bool { state.with_mutex { mut st => st.active } }
+
+    fn shutdown() { state.with_mutex { mut st => st.active = false } }
+}
+
+pub layer TrayHost.Memory: TrayHost, MemoryTrayCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<TrayStateData>> =
+        std.sync.Shared.new_mutex(TrayStateData {})
+
+    fn sync_menu(next_labels: SharedMenuLabels, always_on_top: bool) {
+        let copy = SharedMenuLabels {
+            topmost: next_labels.topmost.clone(),
+            switch_language: next_labels.switch_language.clone(),
+            toggle_dock: next_labels.toggle_dock.clone(),
+            quit: next_labels.quit.clone(),
+        }
+        state.with_mutex { mut st =>
+            st.labels = move copy
+            st.checked = always_on_top
+            st.updates += 1u64
+        }
+    }
+
+    fn poll_action() -> Option<TrayAction> {
+        state.with_mutex { mut st =>
+            if st.queue.is_empty() { return Option<TrayAction>.None }
+            let first = st.queue[0u64]
+            let rest = Vec.with_capacity<TrayAction>(st.queue.len() - 1u64)
+            for i in 1u64..st.queue.len() {
+                rest.push(st.queue[i])
+            }
+            st.queue = move rest
+            Option<TrayAction>.Some(first)
+        }
+    }
+
+    fn is_resident() -> bool { state.with_mutex { mut st => st.active } }
+    fn shutdown() { state.with_mutex { mut st => st.active = false } }
+
+    fn push_action(act: TrayAction) {
+        state.with_mutex { mut st => st.queue.push(act) }
+    }
+    fn current_labels() -> SharedMenuLabels {
+        state.with_mutex { mut st =>
+            SharedMenuLabels {
+                topmost: st.labels.topmost.clone(),
+                switch_language: st.labels.switch_language.clone(),
+                toggle_dock: st.labels.toggle_dock.clone(),
+                quit: st.labels.quit.clone(),
+            }
+        }
+    }
+    fn current_checked() -> bool { state.with_mutex { mut st => st.checked } }
+    fn update_count() -> u64 { state.with_mutex { mut st => st.updates } }
+    fn is_shutdown() -> bool { state.with_mutex { mut st => !st.active } }
+}

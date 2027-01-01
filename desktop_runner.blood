@@ -1,0 +1,862 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood Multi-Window Desktop Runner & Headless Screenshot Renderer
+// Manages Main, Independent Editor, 30px Floating Q Ball, and Dock Menu.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AppWindowId {
+    Main
+    Editor
+    Dock
+    DockMenu
+}
+
+pub struct HttpImageResult {
+    pub key: str
+    pub image: Option<DecodedImage>
+}
+
+pub struct DesktopRuntime {
+    pub app: AppState
+    pub editor_doc: ui.SharedDocument
+    pub editor_owner: ui.authority.Owner
+    pub editor_mounted_win: u64 = 0u64
+    pub editor_synced_session: u64 = 0u64
+    pub decoded_images: Map<str, DecodedImage> = Map.new<str, DecodedImage>()
+    pub dock_last_presented_gen: u64 = 0u64
+    pub editor_was_open: bool = false
+    pub last_topmost: bool = false
+    pub applied_topmost_once: bool = false
+}
+
+pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn make_editor_doc(text: str, win_seq: u64) -> Option<(ui.SharedDocument, ui.authority.Owner)> {
+    let .Some(doc) = ui.SharedDocument.new(
+        ui.key("q-note-editor-doc"),
+        text.clone(),
+        ui.doc.HistoryLimit {},
+        2u64,
+    ) else {
+        return .None
+    }
+    let owner = match doc.mount(ui.key("q-note-editor-pane"), win_seq) {
+        .Some(o) => o
+        .None => doc.owner
+    }
+    .Some((move doc, owner))
+}
+
+priv fn build_cjk_font_set() -> ui.app.FontSet {
+    let fs = ui.app.FontSet.new()
+    // Register first available CJK-capable sans family on Linux/Windows/macOS.
+    let family = match std.os.target_os() {
+        1u8 => "PingFang SC"
+        2u8 => "Microsoft YaHei UI"
+        _ => "Noto Sans CJK SC"
+    }
+    fs.add(ui.FACE_USER, family, ui.FACE_REGULAR)
+    fs.add(ui.FACE_USER + 1u8, family, ui.FACE_BOLD)
+    fs
+}
+
+// Background worker fetching remote http(s):// image URLs without blocking the UI loop.
+priv fn http_image_worker(
+    req_ch: std.sync.Channel<str>,
+    res_ch: std.sync.Channel<HttpImageResult>,
+) needs { http.Client } {
+    loop {
+        let url = req_ch.recv() catch { std.sync.ChannelClosed => return }
+        let decoded: Option<DecodedImage> = {
+            let req = build_get_request(url, "image/*,*/*;q=0.8", 12_000u64, 16_777_216u64)
+            let resp_opt: Option<http.ClientResponse> = try http.Client.execute(req)
+            match move resp_opt {
+                .Some(resp) => {
+                    if resp.status < 200u16 || resp.status >= 300u16 {
+                        Option<DecodedImage>.None
+                    } else {
+                        let dec_opt: Option<DecodedImage> = try decode_image_bytes(resp.body)
+                        move dec_opt
+                    }
+                }
+                .None => Option<DecodedImage>.None
+            }
+        }
+        let _ = res_ch.send(HttpImageResult { key: move url, image: move decoded })
+    }
+}
+
+priv fn declare_desktop_shell(rt: DesktopRuntime, mut sh: ui.app.Shell<AppWindowId, Msg>) {
+    let s = rt.app
+    let tr = strings(s.settings.language)
+
+    // App-level quit flushes SQLite and saves geometry/draft safely (TRAY-006).
+    sh.on_quit(.RequestQuit { now_ms: 0i64 })
+
+    // Periodic 50ms tick drives toast expiry, action bar close, window debounce, dock animation,
+    // and daily 17:00 update scheduler.
+    sh.every("app-tick", std.time.Duration { ns: 50_000_000i64 }, .Tick { now_ms: 0i64 })
+
+    // 1. Main window (borderless FloatingPanel so self-drawn titlebar is the single titlebar, WIN-005).
+    let main_vis = s.main_visible && !s.main_minimized && !s.dock.main_hidden
+    let main_spec = ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.Size { w: s.main_w, h: s.main_h },
+            origin: .Some(ui.app.Point.new(s.main_x, s.main_y)),
+            min: .Some(ui.Size { w: MAIN_MIN_W, h: MAIN_MIN_H }),
+            focus: .Activating,
+            ignores_mouse: false,
+            close: .Ask,
+            visible: main_vis,
+        },
+        theme: .Light,
+        capacity: 4096u64,
+    }
+    sh.window_with(.Main, tr.app_title, main_spec)
+    sh.on_close(.CloseMainWindow)
+    sh.on_change { info =>
+        .ResizeWindow { target: .Main, w: info.w, h: info.h, now_ms: 0i64 }
+    }
+
+    // 2. Independent Editor window (opened on demand, single instance, FEATURES.md §6).
+    if s.editor.open {
+        let ed_title = if s.editor.note_id.is_some() { tr.editor_edit_title } else { tr.editor_new_title }
+        let ed_spec = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size { w: s.editor.w, h: s.editor.h },
+                origin: .Some(ui.app.Point.new(s.editor.x, s.editor.y)),
+                min: .Some(ui.Size { w: EDITOR_MIN_W, h: EDITOR_MIN_H }),
+                focus: .Activating,
+                ignores_mouse: false,
+                close: .Ask,
+                visible: true,
+            },
+            theme: .Light,
+            capacity: 2048u64,
+        }
+        sh.window_with(.Editor, ed_title, ed_spec)
+        sh.on_close(.EditorCancel)
+        sh.on_change { info =>
+            .ResizeWindow { target: .Editor, w: info.w, h: info.h, now_ms: 0i64 }
+        }
+    }
+
+    // 3. 30x30 floating Q ball dock window (FEATURES.md §12).
+    if s.dock.mode || s.dock.visible {
+        let dock_spec = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size { w: DOCK_WINDOW_SIZE, h: DOCK_WINDOW_SIZE },
+                origin: .Some(ui.app.Point.new(s.dock.x, s.dock.y)),
+                min: .Some(ui.Size { w: DOCK_WINDOW_SIZE, h: DOCK_WINDOW_SIZE }),
+                focus: .NonActivating,
+                ignores_mouse: false,
+                close: .Hide,
+                visible: s.dock.visible,
+            },
+            theme: .Light,
+            capacity: 128u64,
+        }
+        sh.window_with(.Dock, "Q Note Dock", dock_spec)
+    }
+
+    // 4. Shared popup menu window for dock right-click (FEATURES.md §12.3 / §13).
+    if s.dock.menu_open {
+        let menu_w = 184.0f32
+        let menu_h = 148.0f32
+        let clamped = clamp_context_menu_position(
+            s.dock.menu_x,
+            s.dock.menu_y,
+            menu_w,
+            menu_h,
+            s.work_area.x + s.work_area.w,
+            s.work_area.y + s.work_area.h,
+            MENU_VIEWPORT_MARGIN,
+        )
+        let menu_spec = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size { w: menu_w, h: menu_h },
+                origin: .Some(ui.app.Point.new(clamped.x, clamped.y)),
+                focus: .Activating,
+                ignores_mouse: false,
+                close: .Hide,
+                visible: true,
+            },
+            theme: .Light,
+            capacity: 256u64,
+        }
+        sh.window_with(.DockMenu, "Q Note Menu", menu_spec)
+        sh.on_close(.DockCloseMenu)
+    }
+}
+
+priv fn draw_desktop_window(wid: AppWindowId, rt: DesktopRuntime, mut v: ui.View<Msg>) {
+    let now_ms = rt.app.last_now_ms
+    match wid {
+        .Main => draw_main_window(rt.app, mut v, now_ms)
+        .Editor => draw_editor_window(rt.app, mut v, rt.editor_doc, rt.editor_owner, now_ms)
+        .Dock => draw_dock_window(rt.app, mut v, now_ms)
+        .DockMenu => draw_dock_menu_window(rt.app, mut v, now_ms)
+    }
+}
+
+priv fn stamp_msg_time(move msg: Msg, now_ms: i64) -> Msg {
+    match move msg {
+        .Tick { now_ms: t } => .Tick { now_ms: if t == 0i64 { now_ms } else { t } }
+        .MoveWindow { target, x, y, now_ms: t } => .MoveWindow { target, x, y, now_ms: if t == 0i64 { now_ms } else { t } }
+        .ResizeWindow { target, w, h, now_ms: t } => .ResizeWindow { target, w, h, now_ms: if t == 0i64 { now_ms } else { t } }
+        .CopyNote { note_id, from_body, now_ms: t } => .CopyNote {
+            note_id: move note_id,
+            from_body,
+            now_ms: if t == 0i64 { now_ms } else { t },
+        }
+        .ScheduleCloseActionBar { note_id, now_ms: t } => .ScheduleCloseActionBar {
+            note_id: move note_id,
+            now_ms: if t == 0i64 { now_ms } else { t },
+        }
+        .FinishNoteDrag { now_ms: t } => .FinishNoteDrag { now_ms: if t == 0i64 { now_ms } else { t } }
+        .FinishCardResize { now_ms: t } => .FinishCardResize { now_ms: if t == 0i64 { now_ms } else { t } }
+        .EditorAddManualMedia { now_ms: t } => .EditorAddManualMedia { now_ms: if t == 0i64 { now_ms } else { t } }
+        .EditorPickImages { now_ms: t } => .EditorPickImages { now_ms: if t == 0i64 { now_ms } else { t } }
+        .EditorPasteClipboardImage { now_ms: t } => .EditorPasteClipboardImage { now_ms: if t == 0i64 { now_ms } else { t } }
+        .EditorSave { now_ms: t } => .EditorSave { now_ms: if t == 0i64 { now_ms } else { t } }
+        .ExportData { now_ms: t } => .ExportData { now_ms: if t == 0i64 { now_ms } else { t } }
+        .ImportData { now_ms: t } => .ImportData { now_ms: if t == 0i64 { now_ms } else { t } }
+        .CheckUpdates { silent, now_ms: t } => .CheckUpdates { silent, now_ms: if t == 0i64 { now_ms } else { t } }
+        .ConfirmInstallUpdate { now_ms: t } => .ConfirmInstallUpdate { now_ms: if t == 0i64 { now_ms } else { t } }
+        .CollapseToDock { use_anchor, now_ms: t } => .CollapseToDock { use_anchor, now_ms: if t == 0i64 { now_ms } else { t } }
+        .RestoreFromDock { keep_full, remember_anchor, now_ms: t } => .RestoreFromDock {
+            keep_full,
+            remember_anchor,
+            now_ms: if t == 0i64 { now_ms } else { t },
+        }
+        .DockPointerUp { screen_x, screen_y, now_ms: t } => .DockPointerUp {
+            screen_x,
+            screen_y,
+            now_ms: if t == 0i64 { now_ms } else { t },
+        }
+        .TrayEvent { action, now_ms: t } => .TrayEvent { action, now_ms: if t == 0i64 { now_ms } else { t } }
+        .RequestQuit { now_ms: t } => .RequestQuit { now_ms: if t == 0i64 { now_ms } else { t } }
+        other => move other
+    }
+}
+
+priv fn update_desktop_runtime(
+    mut rt: DesktopRuntime,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, AutoStartHost, DesktopOps, TrayHost, UpdateTransport } {
+    let now_ms = now_epoch_ms()
+    rt.app.last_now_ms = now_ms
+
+    match move msg {
+        .EditorApplyDocChange { change } => {
+            let _ = rt.editor_doc.apply_change(change)
+            let updated_text = rt.editor_doc.text().to_owned()
+            dispatch_msg(mut rt.app, .EditorContentChanged { text: move updated_text })
+        }
+        other => {
+            let stamped = stamp_msg_time(move other, now_ms)
+            dispatch_msg(mut rt.app, move stamped)
+        }
+    }
+
+    if rt.app.quit_requested {
+        cmds.quit()
+    }
+}
+
+priv fn collect_active_image_keys(s: AppState) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let seen = Set.new<str>()
+    for note in s.notes {
+        for att in note.attachments {
+            if att.kind == .Image && !seen.contains(att.value) {
+                seen.insert(att.value.clone())
+                keys.push(att.value.clone())
+            }
+        }
+    }
+    if s.editor.open {
+        for att in s.editor.draft.attachments {
+            if att.kind == .Image && !seen.contains(att.value) {
+                seen.insert(att.value.clone())
+                keys.push(att.value.clone())
+            }
+        }
+    }
+    if s.preview.open {
+        for att in s.preview.images {
+            if att.kind == .Image && !seen.contains(att.value) {
+                seen.insert(att.value.clone())
+                keys.push(att.value.clone())
+            }
+        }
+    }
+    keys
+}
+
+priv fn ensure_image_decoded(
+    mut rt: DesktopRuntime,
+    key: str,
+    http_req: std.sync.Channel<str>,
+) needs { std.sys.Fs } {
+    if rt.app.image_cache.lookup(key).is_some() {
+        return
+    }
+    if is_http_url(key) {
+        rt.app.image_cache.insert(key.clone(), ImageCacheEntry { loading: true })
+        let _ = http_req.send(key.clone())
+        return
+    }
+    let dec: Option<DecodedImage> = try decode_local_or_data_image(key)
+    match move dec {
+        .Some(img) => {
+            let w = img.width
+            let h = img.height
+            rt.decoded_images.insert(key.clone(), move img)
+            rt.app.image_cache.insert(key.clone(), ImageCacheEntry { width: w, height: h })
+        }
+        .None => {
+            rt.app.image_cache.insert(key.clone(), ImageCacheEntry { failed: true })
+        }
+    }
+}
+
+priv fn drain_http_images(
+    mut rt: DesktopRuntime,
+    http_res: std.sync.Channel<HttpImageResult>,
+) -> bool {
+    let any = false
+    loop {
+        match http_res.try_recv() {
+            .Ok(res) => {
+                any = true
+                match move res.image {
+                    .Some(img) => {
+                        let w = img.width
+                        let h = img.height
+                        rt.decoded_images.insert(res.key.clone(), move img)
+                        rt.app.image_cache.insert(res.key.clone(), ImageCacheEntry { width: w, height: h })
+                    }
+                    .None => {
+                        rt.app.image_cache.insert(res.key.clone(), ImageCacheEntry { failed: true })
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    any
+}
+
+priv fn upload_pending_images_to_window(
+    mut r: ui.app.Runner<AppWindowId, Msg>,
+    mut rt: DesktopRuntime,
+    wid: AppWindowId,
+    keys: Vec<str>,
+) -> bool needs { ui.WindowHost } {
+    let uploaded = false
+    let _ = r.with_window(wid) { mut sh =>
+        for key in keys {
+            let Some(ce) = rt.app.image_cache.lookup(key) else { continue }
+            if ce.failed || ce.loading { continue }
+            let need = match wid {
+                .Main => ce.main_slot_id == 0u32
+                .Editor => ce.editor_slot_id == 0u32
+                _ => false
+            }
+            if !need { continue }
+            if rt.decoded_images.lookup(key) is .Some(dec) {
+                let img_id = sh.upload_image(dec.rgba, dec.width, dec.height)
+                if img_id.raw > 0u32 {
+                    let next = ce
+                    match wid {
+                        .Main => next.main_slot_id = img_id.raw
+                        .Editor => next.editor_slot_id = img_id.raw
+                        _ => {}
+                    }
+                    rt.app.image_cache.insert(key.clone(), next)
+                    uploaded = true
+                }
+            }
+        }
+    }
+    uploaded
+}
+
+priv fn clear_editor_image_slots(mut rt: DesktopRuntime) {
+    let keys = collect_active_image_keys(rt.app)
+    for key in keys {
+        if rt.app.image_cache.lookup(key) is .Some(ce) {
+            if ce.editor_slot_id != 0u32 {
+                let next = ce
+                next.editor_slot_id = 0u32
+                rt.app.image_cache.insert(key.clone(), next)
+            }
+        }
+    }
+}
+
+priv fn sync_runtime_after_turn(
+    mut r: ui.app.Runner<AppWindowId, Msg>,
+    mut rt: DesktopRuntime,
+    http_req: std.sync.Channel<str>,
+    http_res: std.sync.Channel<HttpImageResult>,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Env,
+    ui.WindowHost,
+    AutoStartHost,
+    DesktopOps,
+    TrayHost,
+    UpdateTransport,
+    WinOsSys,
+} {
+    let now_ms = now_epoch_ms()
+    rt.app.last_now_ms = now_ms
+
+    // 1. Drain completed async HTTP image decodes.
+    let img_changed = drain_http_images(mut rt, http_res)
+
+    // 2. Refresh real screen work area and backing scale from Main window display.
+    let _ = r.with_window(.Main) { mut sh =>
+        if sh.window_display() is .Some(dm) {
+            let vr = dm.visible_rect()
+            if vr.w > 100.0 && vr.h > 100.0 {
+                rt.app.work_area = ScreenRect { x: vr.x, y: vr.y, w: vr.w, h: vr.h }
+            }
+            if dm.scale > 0.0 {
+                rt.app.main_scale = dm.scale
+            }
+        }
+    }
+
+    // 3. Flush pending clipboard writes through native Window clipboard (COPY-001..005).
+    if rt.app.pending_clipboard_write is .Some(clip_text) {
+        let copied = false
+        let _ = r.with_window(.Main) { mut sh =>
+            copied = sh.clipboard_write(clip_text)
+        }
+        if !copied {
+            let _ = r.with_window(.Editor) { mut sh =>
+                copied = sh.clipboard_write(clip_text)
+            }
+        }
+        rt.app.pending_clipboard_write = .None
+    }
+
+    // 4. Sync native always-on-top level across Main, Editor, Dock, and DockMenu (WIN-004).
+    let topmost = rt.app.settings.always_on_top
+    let level = if topmost { ui.WindowLevel.Floating } else { ui.WindowLevel.Normal }
+    if !rt.applied_topmost_once || rt.last_topmost != topmost || (!rt.editor_was_open && rt.app.editor.open) {
+        let _ = r.with_window(.Main) { mut sh => let _ = sh.set_window_level(level) }
+        let _ = r.with_window(.Editor) { mut sh => let _ = sh.set_window_level(level) }
+        rt.last_topmost = topmost
+        rt.applied_topmost_once = true
+    }
+    let _ = r.with_window(.Dock) { mut sh => let _ = sh.set_window_level(.Floating) }
+    let _ = r.with_window(.DockMenu) { mut sh => let _ = sh.set_window_level(.Floating) }
+
+    // 5. Sync Editor SharedDocument mount when Editor opens, closes, or switches note session.
+    if rt.app.editor.open {
+        if r.find_slot(.Editor) is .Some(eslot) {
+            let leased = r.take_slot(eslot)
+            let win_seq = 0u64
+            if move leased is .Some(lw) {
+                win_seq = lw.session.window
+                r.restore_slot(eslot, move lw)
+            }
+            if win_seq > 0u64 && (rt.editor_mounted_win != win_seq || rt.editor_synced_session != rt.app.editor.session_gen) {
+                if make_editor_doc(rt.app.editor.draft.content, win_seq) is .Some((doc, owner)) {
+                    rt.editor_doc = move doc
+                    rt.editor_owner = owner
+                    rt.editor_mounted_win = win_seq
+                    rt.editor_synced_session = rt.app.editor.session_gen
+                    r.invalidate(.Editor)
+                }
+            }
+        }
+    } else if rt.editor_was_open {
+        rt.editor_mounted_win = 0u64
+        clear_editor_image_slots(mut rt)
+    }
+    rt.editor_was_open = rt.app.editor.open
+
+    // 6. Sync Dock native handoff & Windows half-hidden clip region (DOCK-022..025, DOCK-015).
+    if rt.app.dock.mode && rt.app.dock.visible && r.is_open(.Dock) {
+        if rt.dock_last_presented_gen != rt.app.dock.transition_gen {
+            rt.dock_last_presented_gen = rt.app.dock.transition_gen
+            dispatch_msg(mut rt.app, .DockNativePresented {
+                gen: rt.app.dock.transition_gen,
+                now_ms,
+            })
+            r.invalidate_all()
+        }
+        let _ = r.with_window(.Dock) { mut sh =>
+            let clip: Option<ClipRegion> = if rt.app.dock.half_hidden {
+                match rt.app.dock.edge {
+                    .Some(e) => .Some(dock_clip_region(e, rt.app.main_scale))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let _ = apply_win_dock_clip(sh.host_handle(), clip)
+        }
+    }
+
+    // 7. Decode and upload active image attachments to open windows.
+    let img_keys = collect_active_image_keys(rt.app)
+    for k in img_keys {
+        ensure_image_decoded(mut rt, k, http_req)
+    }
+    if upload_pending_images_to_window(mut r, mut rt, .Main, img_keys) {
+        img_changed = true
+    }
+    if rt.app.editor.open && upload_pending_images_to_window(mut r, mut rt, .Editor, img_keys) {
+        img_changed = true
+    }
+    if img_changed {
+        r.invalidate_all()
+    }
+
+    // 8. Poll resident tray actions.
+    while TrayHost.poll_action() is .Some(action) {
+        dispatch_msg(mut rt.app, .TrayEvent { action, now_ms })
+        r.invalidate_all()
+    }
+
+    if rt.app.quit_requested {
+        r.request_quit()
+    }
+}
+
+pub fn run_desktop_app(
+    db_path: str,
+    legacy_candidates: Vec<str>,
+    system_lang: Language,
+) -> u8
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Env,
+        std.tasks.Tasks,
+        http.Client,
+        ui.WindowHost,
+        AutoStartHost,
+        DesktopOps,
+        TrayHost,
+        UpdateTransport,
+        WinOsSys,
+    } {
+    let now_ms = now_epoch_ms()
+    let default_wa = ScreenRect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 }
+    let app = boot_app_state(
+        db_path,
+        legacy_candidates,
+        system_lang,
+        default_wa,
+        1.0,
+        now_ms,
+        .None,
+    )
+
+    let http_req = std.sync.Channel.new<str>(64u64)
+    let http_res = std.sync.Channel.new<HttpImageResult>(64u64)
+
+    let .Some((init_doc, init_owner)) = make_editor_doc(app.editor.draft.content, 1u64) else {
+        http_req.close()
+        http_res.close()
+        std.sync.Channel.release(move http_req)
+        std.sync.Channel.release(move http_res)
+        return 1u8
+    }
+    let rt = DesktopRuntime {
+        app: move app,
+        editor_doc: move init_doc,
+        editor_owner: init_owner,
+    }
+
+    let status = scope {
+        let img_worker = fork {
+            http_image_worker(http_req, http_res)
+        }
+
+        let r = ui.app.Runner.open<AppWindowId, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_fonts(build_cjk_font_set())
+
+        while r.next(mut rt, declare_desktop_shell, draw_desktop_window, update_desktop_runtime) {
+            sync_runtime_after_turn(mut r, mut rt, http_req, http_res)
+        }
+
+        http_req.close()
+        std.tasks.Task.join_ok(move img_worker)
+        0u8
+    }
+    http_res.close()
+    std.sync.Channel.release(move http_req)
+    std.sync.Channel.release(move http_res)
+    status
+}
+
+// ============================================================================
+// Headless GPU PNG Screenshot Mode (--screenshot) for Visual Verification
+// Never touches user's real ~/.q-note/q-note.db; always uses isolated TempDir.
+// ============================================================================
+
+priv fn make_demo_png_data_url() -> str {
+    // Generate a crisp 240x160 warm gradient card thumbnail in pure Blood RGBA + PNG data URL.
+    let w = 240u32
+    let h = 160u32
+    let rgba = Vec.new<u8>()
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let r = (255u32 - (y * 90u32) / h).to_u8()
+            let g = (205u32 - (x * 70u32) / w).to_u8()
+            let b = (92u32 + (x * 130u32) / w).to_u8()
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(255u8)
+        }
+    }
+    let img = image.Image { w, h, pixels: move rgba }
+    let png = image.png_encode(img) ?? Vec.new<u8>()
+    encode_data_url("image/png", png.view_of())
+}
+
+priv fn populate_demo_state(mut s: AppState, lang: Language, view_kind: str) {
+    s.settings.language = lang
+    let now_ms = 1_767_280_000_000i64
+    s.last_now_ms = now_ms
+    let demo_img = make_demo_png_data_url()
+
+    let is_zh = lang == .Zh
+    let n1 = Note {
+        id: "demo-1",
+        content: if is_zh { "上线前检查清单：确认 blood-v0.3.0 发布包与 SHA256SUMS 一致" } else { "Release checklist: verify blood-v0.3.0 bundles and SHA256SUMS" },
+        color: "#fff9db",
+        pinned: true,
+        sort_order: 0i64,
+        attachments: [],
+        created_at: now_ms - 3_600_000i64,
+        updated_at: now_ms,
+    }
+    let n2 = Note {
+        id: "demo-2",
+        content: if is_zh { "设计稿截图与接口文档\n支持点击缩略图放大预览，正文一键复制" } else { "Design mockup & API notes\nClick thumbnails to zoom, click body to copy" },
+        color: "#d0ebff",
+        pinned: true,
+        sort_order: 1i64,
+        attachments: [
+            NoteAttachment {
+                id: "att-img-1",
+                kind: .Image,
+                source: .Data,
+                value: demo_img.clone(),
+                name: .Some("mockup.png"),
+                created_at: now_ms - 2_400_000i64,
+            },
+            NoteAttachment {
+                id: "att-file-1",
+                kind: .File,
+                source: .Path,
+                value: "/home/dev/docs/api-spec.pdf",
+                name: .Some("api-spec.pdf"),
+                created_at: now_ms - 2_400_000i64,
+            },
+        ],
+        created_at: now_ms - 2_400_000i64,
+        updated_at: now_ms - 1_200_000i64,
+    }
+    let n3 = Note {
+        id: "demo-3",
+        content: if is_zh {
+            "Pure Blood 0.0.30 桌面便签：\n零外部运行时依赖，兼容 ~/.q-note/q-note.db SQLite 数据格式，支持拖拽排序与四边吸附悬浮球。"
+        } else {
+            "Pure Blood 0.0.30 desktop sticky notes:\nZero JS/Rust runtime, compatible with ~/.q-note/q-note.db SQLite, drag sort & 4-edge dock ball."
+        },
+        color: "#b2f2bb",
+        pinned: false,
+        sort_order: 2i64,
+        attachments: [],
+        created_at: now_ms - 1_800_000i64,
+        updated_at: now_ms - 1_500_000i64,
+    }
+    let n4 = Note {
+        id: "demo-4",
+        content: "https://github.com/ywenhao/q-note",
+        color: "#ffdeeb",
+        pinned: false,
+        sort_order: 3i64,
+        attachments: [],
+        created_at: now_ms - 1_000_000i64,
+        updated_at: now_ms - 1_000_000i64,
+    }
+    s.notes = [move n1, move n2, move n3, move n4]
+
+    if view_kind == "settings" {
+        s.modal = .Settings
+    } else if view_kind == "editor" {
+        s.editor.open = true
+        s.editor.note_id = .Some("demo-2")
+        s.editor.draft = create_note_draft(.Some(s.notes[1u64].clone_note()))
+    } else if view_kind == "preview" {
+        s.preview.open = true
+        s.preview.host = .Main
+        s.preview.images = [
+            NoteAttachment {
+                id: "att-img-1",
+                kind: .Image,
+                source: .Data,
+                value: demo_img,
+                name: .Some("mockup.png"),
+                created_at: now_ms,
+            },
+        ]
+        s.preview.index = 0u64
+        s.preview.zoom_pct = 100i64
+    } else if view_kind == "dock" {
+        s.dock.mode = true
+        s.dock.visible = true
+        s.dock.fade_opacity = 1.0
+    }
+}
+
+priv fn upload_demo_images_headless(mut s: AppState, mut sh: ui.Window, for_editor: bool)
+    needs { std.sys.Fs, ui.WindowHost } {
+    let keys = collect_active_image_keys(s)
+    for k in keys {
+        let dec: Option<DecodedImage> = try decode_local_or_data_image(k)
+        if move dec is .Some(img) {
+            let id = sh.upload_image(img.rgba, img.width, img.height)
+            let entry = ImageCacheEntry {
+                main_slot_id: if for_editor { 0u32 } else { id.raw },
+                editor_slot_id: if for_editor { id.raw } else { 0u32 },
+                width: img.width,
+                height: img.height,
+            }
+            s.image_cache.insert(k.clone(), entry)
+        }
+    }
+}
+
+pub fn run_headless_screenshot(args: Vec<str>, system_lang: Language) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+    if args.len() < 2u64 { return 2u8 }
+    let out_path = args[1u64].clone()
+    let view_kind = "main"
+    let lang = system_lang
+    let demo = false
+    let w = MAIN_DEFAULT_W
+    let h = MAIN_DEFAULT_H
+    let custom_w = false
+    let custom_h = false
+
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1u64
+        if flag == "--demo" {
+            demo = true
+        } else if flag == "--view" && i < args.len() {
+            view_kind = args[i].clone()
+            i += 1u64
+        } else if flag == "--lang" && i < args.len() {
+            lang = if args[i] == "en" { .En } else { .Zh }
+            i += 1u64
+        } else if flag == "--width" && i < args.len() {
+            w = std.num.clamp(std.num.parse_u64(args[i]) ?? 360u64, 30u64, 1600u64).to_f32()
+            custom_w = true
+            i += 1u64
+        } else if flag == "--height" && i < args.len() {
+            h = std.num.clamp(std.num.parse_u64(args[i]) ?? 600u64, 30u64, 1600u64).to_f32()
+            custom_h = true
+            i += 1u64
+        } else {
+            return 2u8
+        }
+    }
+
+    if !custom_w {
+        w = if view_kind == "editor" { EDITOR_DEFAULT_W }
+            else if view_kind == "dock" { DOCK_WINDOW_SIZE }
+            else { MAIN_DEFAULT_W }
+    }
+    if !custom_h {
+        h = if view_kind == "editor" { EDITOR_DEFAULT_H }
+            else if view_kind == "dock" { DOCK_WINDOW_SIZE }
+            else { MAIN_DEFAULT_H }
+    }
+
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+    let tmp_dir = "$tmp_root/q-note-shot-${now_epoch_ms()}"
+    let _ = try std.sys.Fs.make_dir_all(tmp_dir)
+    let db_path = "$tmp_dir/q-note.db"
+    defer {
+        let _ = try std.sys.Fs.remove(db_path)
+        let _ = try std.sys.Fs.remove("$db_path-wal")
+        let _ = try std.sys.Fs.remove("$db_path-shm")
+        let _ = try std.sys.Fs.remove(tmp_dir)
+    }
+
+    provide {
+        AutoStartHost.Memory,
+        DesktopOps.Memory,
+        TrayHost.Memory,
+        UpdateTransport.Memory,
+    } {
+        let s = boot_app_state(
+            db_path,
+            [],
+            lang,
+            ScreenRect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 },
+            1.0,
+            now_epoch_ms(),
+            .None,
+        )
+        s.settings.language = lang
+        if demo {
+            populate_demo_state(mut s, lang, view_kind)
+        } else if view_kind == "settings" {
+            s.modal = .Settings
+        } else if view_kind == "editor" {
+            s.editor.open = true
+        } else if view_kind == "dock" {
+            s.dock.mode = true
+            s.dock.visible = true
+            s.dock.fade_opacity = 1.0
+        }
+
+        let sh = ui.Window.open(w, h, "Q Note", .Light, .Headless { scale: .Scale1x })
+        defer sh.close()
+        if !sh.is_open() { return 2u8 }
+        register_cjk_fonts(mut sh)
+        upload_demo_images_headless(mut s, mut sh, view_kind == "editor")
+
+        let scene = ui.Scene.open<Msg>(4096u64, w, h)
+        let kind = if view_kind == "editor" {
+            let .Some((doc, owner)) = make_editor_doc(s.editor.draft.content, 1u64) else { return 2u8 }
+            scene.step_host_with(s, mut sh) { st, mut v =>
+                draw_editor_window(st, mut v, doc, owner, st.last_now_ms)
+            }
+        } else if view_kind == "dock" {
+            scene.step_host_with(s, mut sh) { st, mut v =>
+                draw_dock_window(st, mut v, st.last_now_ms)
+            }
+        } else {
+            scene.step_host_with(s, mut sh) { st, mut v =>
+                draw_main_window(st, mut v, st.last_now_ms)
+            }
+        }
+        let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+        if sh.screenshot(out_path) { 0u8 } else { 3u8 }
+    }
+}

@@ -1,0 +1,640 @@
+namespace q_note
+
+// ============================================================================
+// Shared Overlays: Image Preview, Settings, Confirm Delete All,
+// Update Confirm, Update Progress, and Toast (FEATURES.md §§7, 8, 10, 13).
+// ============================================================================
+
+pub fn draw_toast(s: AppState, mut v: ui.View<Msg>) {
+    let .Some(toast) = s.toast else { return }
+    let bg = match toast.kind {
+        .Error => rgba_color(COLOR_DANGER, 0.94)
+        .Success => rgba_color(0x1D1D1Fu32, 0.88)
+        .Info => rgba_color(0x1D1D1Fu32, 0.84)
+    }
+    let pill = v.style(ui.Style {
+        bg: .Some(bg),
+        color: .Some(rgb_color(0xFFFFFFu32)),
+        font: ui_font(12.5, false),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        overlay: true,
+        blocks_input: false,
+        fade_enter: true,
+        fade_exit: true,
+    })
+    let wrap = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    v.col("toast-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .End,
+        style: wrap,
+    }.with_pad(ui.Insets { top: 0.0, right: 12.0, bottom: 34.0, left: 12.0 })) { mut v =>
+        v.row("toast-pill", ui.Box { w: .Hug, h: .Hug, style: pill }) { mut v =>
+            let txt_st = v.style(ui.Style {
+                color: .Some(rgb_color(0xFFFFFFu32)),
+                font: ui_font(12.5, false),
+            })
+            v.text("toast-text", toast.message, txt_st)
+        }
+    }
+}
+
+pub fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, now_ms: i64) {
+    let tr = strings(s.settings.language)
+    let vp_w = v.width()
+    let panel_w = std.num.max(220.0f32, std.num.min(276.0f32, vp_w - 32.0))
+
+    let backdrop = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.34)),
+        overlay: true,
+        blocks_input: true,
+        fade_enter: true,
+        fade_exit: true,
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xFFFFFFu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(rgb_color(COLOR_TEXT_PRIMARY)),
+        font: ui_font(14.0, true),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0xF5F6F8u32, 0.9)),
+        hover_bg: .Some(rgba_color(0xEBEDF0u32, 1.0)),
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let action_btn = v.style(ui.Style {
+        bg: .Some(rgba_color(0xF5F6F8u32, 0.95)),
+        hover_bg: .Some(rgba_color(0xE8EAEEu32, 1.0)),
+        pressed_bg: .Some(rgba_color(0xDCDFE6u32, 1.0)),
+        border: .Some(rgba_color(0x1D2735u32, 0.1)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        color: .Some(rgb_color(COLOR_TEXT_PRIMARY)),
+        font: ui_font(13.0, false),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.0)),
+        hover_bg: .Some(rgba_color(0x1D2735u32, 0.08)),
+        radius: 12.0,
+    })
+
+    v.stack("settings-overlay", ui.Box { w: .Fill, h: .Fill, style: backdrop }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelModal)
+        // Backdrop click dismisses Settings without passing through to background cards (SETTINGS-001).
+        v.rect("settings-backdrop-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CancelModal)
+
+        v.col("settings-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("settings-panel", ui.Box { w: ui_fixed(panel_w), h: .Hug, gap: 7.0, style: panel_st }) { mut v =>
+                // Consume clicks inside panel so clicking empty space inside panel never closes it.
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { .. } => ui.Reply.Take
+                        _ => ui.Reply.Pass
+                    }
+                }
+
+                // Header: centered title + fixed top-right close button (SETTINGS-001).
+                v.stack("header", ui.Box { w: .Fill, h: ui_fixed(26.0) }) { mut v =>
+                    v.row("title-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("title", tr.settings_title, title_st)
+                    }
+                    v.row("close-right", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                        v.row("close-btn", ui.Box { w: ui_fixed(24.0), h: ui_fixed(24.0), align: .Center, justify: .Center, style: close_st }) { mut v =>
+                            v.on_click(.CancelModal)
+                            icon_view(mut v, "ic", .Close, 12.0, rgb_color(COLOR_TEXT_PRIMARY))
+                        }
+                    }
+                }
+
+                // Row 1: Launch at login switch (#34c759 when enabled).
+                v.row("autostart-row", ui.Box { w: .Fill, h: ui_fixed(36.0), align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+                    v.on_click(.ToggleAutoStart)
+                    let lbl_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(13.0, false) })
+                    v.text("lbl", tr.startup_setting, lbl_st)
+                    let track_bg = if s.settings.auto_start { rgb_color(COLOR_SWITCH_ON) } else { rgba_color(0x8E8E93u32, 0.45) }
+                    let track_st = v.style(ui.Style { bg: .Some(track_bg), radius: 11.0, pad: ui.Insets.all(2.0) })
+                    let knob_st = v.style(ui.Style { bg: .Some(rgb_color(0xFFFFFFu32)), radius: 9.0 })
+                    v.row("switch-track", ui.Box {
+                        w: ui_fixed(38.0),
+                        h: ui_fixed(22.0),
+                        align: .Center,
+                        justify: if s.settings.auto_start { .End } else { .Start },
+                        style: track_st,
+                    }) { mut v =>
+                        v.rect("knob", ui.Box { w: ui_fixed(18.0), h: ui_fixed(18.0), style: knob_st })
+                    }
+                }
+
+                // Row 2: Import and Export side by side in the same row (SETTINGS-001).
+                v.row("io-row", ui.Box { w: .Fill, h: ui_fixed(34.0), gap: 7.0 }) { mut v =>
+                    v.row("import-btn", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: action_btn }) { mut v =>
+                        v.on_click(.ImportData { now_ms })
+                        let st_t = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(13.0, false) })
+                        v.text("lbl", tr.import_label, st_t)
+                    }
+                    v.row("export-btn", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: action_btn }) { mut v =>
+                        v.on_click(.ExportData { now_ms })
+                        let st_t = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(13.0, false) })
+                        v.text("lbl", tr.export_label, st_t)
+                    }
+                }
+
+                // Row 3: Check for updates (red dot + version if update available, disabled while checking).
+                let upd_label = if s.update.checking {
+                    tr.checking_update
+                } else if s.update.available is .Some(rel) {
+                    update_available_title(s.settings.language, rel.version)
+                } else {
+                    tr.check_update
+                }
+                let upd_row_st = v.style(ui.Style {
+                    bg: .Some(rgba_color(0xF5F6F8u32, 0.95)),
+                    hover_bg: .Some(rgba_color(0xE8EAEEu32, 1.0)),
+                    border: .Some(rgba_color(0x1D2735u32, 0.1)),
+                    border_w: 1.0,
+                    radius: CONTROL_RADIUS,
+                    pad: ui.Insets.xy(10.0, 7.0),
+                    opacity: if s.update.checking { 0.55 } else { 1.0 },
+                })
+                v.row("update-row", ui.Box { w: .Fill, h: ui_fixed(34.0), gap: 6.0, align: .Center, justify: .Center, style: upd_row_st }) { mut v =>
+                    if !s.update.checking {
+                        if s.update.available.is_some() {
+                            v.on_click(.OpenUpdateConfirm)
+                        } else {
+                            v.on_click(.CheckUpdates { silent: false, now_ms })
+                        }
+                    }
+                    icon_view(mut v, "ic", .Refresh, 13.0, rgb_color(COLOR_TEXT_PRIMARY))
+                    let st_u = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.5, false) })
+                    v.text("lbl", upd_label, st_u)
+                    if s.update.available.is_some() {
+                        let dot_st = v.style(ui.Style { bg: .Some(rgb_color(COLOR_DANGER)), radius: 3.0 })
+                        v.rect("dot", ui.Box { w: ui_fixed(6.0), h: ui_fixed(6.0), style: dot_st })
+                    }
+                }
+
+                // Row 4: Current version clickable link -> opens exact tag release page (SETTINGS-009).
+                let ver_st = v.style(ui.Style {
+                    bg: .Some(rgba_color(0x000000u32, 0.0)),
+                    hover_bg: .Some(rgba_color(0x1D2735u32, 0.06)),
+                    radius: CONTROL_RADIUS,
+                    pad: ui.Insets.xy(8.0, 5.0),
+                })
+                v.row("version-row", ui.Box { w: .Fill, h: ui_fixed(28.0), gap: 5.0, align: .Center, justify: .Center, style: ver_st }) { mut v =>
+                    v.on_click(.OpenCurrentReleaseUrl)
+                    let st_v = v.style(ui.Style { color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.65)), font: ui_font(12.0, false) })
+                    v.text("ver", "v$APP_VERSION", st_v)
+                    icon_view(mut v, "ext", .ExternalLink, 11.0, rgba_color(COLOR_TEXT_PRIMARY, 0.55))
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_confirm_delete_all_modal(s: AppState, mut v: ui.View<Msg>) {
+    let tr = strings(s.settings.language)
+    let vp_w = v.width()
+    let panel_w = std.num.max(220.0f32, std.num.min(276.0f32, vp_w - 32.0))
+
+    let backdrop = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.36)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xFFFFFFu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let cancel_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xF5F6F8u32)),
+        hover_bg: .Some(rgb_color(0xE8EAEEu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+    })
+    let danger_st = v.style(ui.Style {
+        bg: .Some(rgb_color(COLOR_DANGER)),
+        hover_bg: .Some(rgb_color(0xFD5F57u32)),
+        radius: CONTROL_RADIUS,
+    })
+
+    v.stack("delete-all-overlay", ui.Box { w: .Fill, h: .Fill, style: backdrop }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelModal)
+        v.rect("backdrop-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CancelModal)
+
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: ui_fixed(panel_w), h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { .. } => ui.Reply.Take
+                        _ => ui.Reply.Pass
+                    }
+                }
+                let t_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(14.5, true) })
+                let b_st = v.style(ui.Style { color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.72)), font: ui_font(12.5, false) })
+                v.text("title", tr.confirm_delete_all, t_st)
+                v.text("body", tr.delete_all_body, b_st)
+                v.row("actions", ui.Box { w: .Fill, h: ui_fixed(30.0), gap: 8.0, justify: .End }) { mut v =>
+                    v.row("cancel", ui.Box { w: ui_fixed(72.0), h: .Fill, align: .Center, justify: .Center, style: cancel_st }) { mut v =>
+                        v.on_click(.CancelModal)
+                        let cs = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.5, false) })
+                        v.text("lbl", tr.cancel, cs)
+                    }
+                    v.row("confirm", ui.Box { w: ui_fixed(88.0), h: .Fill, align: .Center, justify: .Center, style: danger_st }) { mut v =>
+                        v.on_click(.ConfirmDeleteAll)
+                        let ds = v.style(ui.Style { color: .Some(rgb_color(0xFFFFFFu32)), font: ui_font(12.5, true) })
+                        v.text("lbl", tr.delete_all, ds)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_update_confirm_modal(s: AppState, mut v: ui.View<Msg>, now_ms: i64) {
+    let .Some(rel) = s.update.available else { return }
+    let tr = strings(s.settings.language)
+    let vp_w = v.width()
+    let panel_w = std.num.max(240.0f32, std.num.min(310.0f32, vp_w - 32.0))
+
+    let backdrop = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.36)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xFFFFFFu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let cancel_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xF5F6F8u32)),
+        hover_bg: .Some(rgb_color(0xE8EAEEu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(rgb_color(COLOR_TEXT_TITLE)),
+        hover_bg: .Some(rgba_color(COLOR_TEXT_TITLE, 0.8)),
+        radius: CONTROL_RADIUS,
+    })
+
+    v.stack("update-confirm-overlay", ui.Box { w: .Fill, h: .Fill, style: backdrop }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelModal)
+        v.rect("backdrop-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CancelModal)
+
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: ui_fixed(panel_w), h: .Hug, gap: 8.0, style: panel_st }) { mut v =>
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { .. } => ui.Reply.Take
+                        _ => ui.Reply.Pass
+                    }
+                }
+                let t_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(14.0, true) })
+                let b_st = v.style(ui.Style { color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.78)), font: ui_font(12.5, false) })
+                v.text("title", update_available_title(s.settings.language, rel.version), t_st)
+                v.text("desc", update_confirm_description(s.settings.language, s.update.bundle), b_st)
+                if rel.notes is .Some(body) && !body.trim().is_empty() {
+                    let note_box = v.style(ui.Style {
+                        bg: .Some(rgb_color(0xF6F7F9u32)),
+                        radius: 6.0,
+                        pad: ui.Insets.all(8.0),
+                    })
+                    v.scroll("notes", ui.Box { w: .Fill, max_h: 110.0, style: note_box }) { mut v =>
+                        let ns = v.style(ui.Style { color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.72)), font: ui_font(12.0, false) })
+                        v.text("text", body, ns)
+                    }
+                }
+                v.row("actions", ui.Box { w: .Fill, h: ui_fixed(30.0), gap: 8.0, justify: .End }) { mut v =>
+                    v.row("cancel", ui.Box { w: ui_fixed(72.0), h: .Fill, align: .Center, justify: .Center, style: cancel_st }) { mut v =>
+                        v.on_click(.CancelModal)
+                        let cs = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.5, false) })
+                        v.text("lbl", tr.cancel, cs)
+                    }
+                    v.row("confirm", ui.Box { w: ui_fixed(92.0), h: .Fill, align: .Center, justify: .Center, style: primary_st }) { mut v =>
+                        v.on_click(.ConfirmInstallUpdate { now_ms })
+                        let ps = v.style(ui.Style { color: .Some(rgb_color(0xFFFFFFu32)), font: ui_font(12.5, true) })
+                        v.text("lbl", tr.update_confirm, ps)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_update_progress_modal(s: AppState, mut v: ui.View<Msg>) {
+    let tr = strings(s.settings.language)
+    let vp_w = v.width()
+    let panel_w = std.num.max(240.0f32, std.num.min(300.0f32, vp_w - 32.0))
+    let can_cancel = s.update.phase != .Installing
+
+    let backdrop = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.42)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xFFFFFFu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+
+    let phase_label = match s.update.phase {
+        .Downloading => tr.update_downloading
+        .Preparing => tr.update_preparing
+        .Installing => update_installing_detail(s.settings.language, s.update.bundle)
+        _ => tr.update_download_progress
+    }
+    let pct_i = (s.update.progress.percent + 0.5).to_i64()
+    let size_text = match s.update.progress.total {
+        .Some(tot) => "${format_byte_size(s.update.progress.downloaded)} / ${format_byte_size(tot)} ($pct_i%)"
+        .None => format_byte_size(s.update.progress.downloaded)
+    }
+
+    v.stack("update-progress-overlay", ui.Box { w: .Fill, h: .Fill, style: backdrop }) { mut v =>
+        if can_cancel {
+            v.key(.Escape, ui.Mods {}, .CancelUpdate)
+        }
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: ui_fixed(panel_w), h: .Hug, gap: 8.0, style: panel_st }) { mut v =>
+                let t_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(14.0, true) })
+                let m_st = v.style(ui.Style { color: .Some(rgba_color(COLOR_TEXT_PRIMARY, 0.72)), font: ui_font(12.0, false) })
+                v.text("phase", phase_label, t_st)
+                if s.update.available is .Some(rel) {
+                    v.text("ver", "v${rel.version}", m_st)
+                }
+                let track_st = v.style(ui.Style { bg: .Some(rgb_color(0xE8EAEEu32)), radius: 4.0 })
+                let fill_ratio = if s.update.phase == .Downloading && s.update.progress.total.is_some() {
+                    std.num.clamp(s.update.progress.percent / 100.0, 0.0f32, 1.0f32)
+                } else {
+                    0.45f32
+                }
+                let fill_w = (panel_w - 28.0) * fill_ratio
+                let fill_st = v.style(ui.Style { bg: .Some(rgb_color(COLOR_ACCENT)), radius: 4.0 })
+                v.row("bar-track", ui.Box { w: .Fill, h: ui_fixed(8.0), style: track_st }) { mut v =>
+                    v.rect("bar-fill", ui.Box { w: ui_fixed(fill_w), h: .Fill, style: fill_st })
+                }
+                if s.update.phase == .Downloading {
+                    v.text("bytes", size_text, m_st)
+                }
+                // Cancel button is strictly forbidden once Installing phase starts (UPDATE-013).
+                if can_cancel {
+                    let cancel_st = v.style(ui.Style {
+                        bg: .Some(rgb_color(0xF5F6F8u32)),
+                        hover_bg: .Some(rgb_color(0xE8EAEEu32)),
+                        border: .Some(rgba_color(0x1D2735u32, 0.14)),
+                        border_w: 1.0,
+                        radius: CONTROL_RADIUS,
+                    })
+                    v.row("actions", ui.Box { w: .Fill, h: ui_fixed(28.0), justify: .End }) { mut v =>
+                        v.row("cancel", ui.Box { w: ui_fixed(72.0), h: .Fill, align: .Center, justify: .Center, style: cancel_st }) { mut v =>
+                            v.on_click(.CancelUpdate)
+                            let cs = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.5, false) })
+                            v.text("lbl", tr.cancel, cs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Shared Image Preview Overlay (Main & Editor) — FEATURES.md §7, PREVIEW-001..013
+// ============================================================================
+
+pub fn draw_image_preview(s: AppState, mut v: ui.View<Msg>, host: PreviewHost) {
+    if !s.preview.open || s.preview.host != host || s.preview.images.is_empty() {
+        return
+    }
+    let tr = strings(s.settings.language)
+    let vp_w = v.width()
+    let vp_h = v.height()
+    let stage_w = std.num.max(64.0f32, vp_w - 88.0)
+    let stage_h = std.num.max(64.0f32, vp_h - 96.0)
+    let idx = if s.preview.index < s.preview.images.len() { s.preview.index } else { 0u64 }
+    let att = s.preview.images[idx]
+
+    let cache_entry = s.image_cache.lookup(att.value)
+    let nat_w = match cache_entry {
+        .Some(ce) => if ce.width > 0u64 { ce.width.to_f32() } else { 320.0 }
+        .None => 320.0
+    }
+    let nat_h = match cache_entry {
+        .Some(ce) => if ce.height > 0u64 { ce.height.to_f32() } else { 220.0 }
+        .None => 220.0
+    }
+    let fitted = preview_fit_size(nat_w, nat_h, vp_w, vp_h)
+    let zoom_scale = s.preview.zoom_pct.to_f32() / 100.0
+    let img_w = fitted.w * zoom_scale
+    let img_h = fitted.h * zoom_scale
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0x0B0E14u32, 0.94)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let tb_btn = v.style(ui.Style {
+        bg: .Some(rgba_color(0xFFFFFFu32, 0.14)),
+        hover_bg: .Some(rgba_color(0xFFFFFFu32, 0.26)),
+        pressed_bg: .Some(rgba_color(0xFFFFFFu32, 0.34)),
+        radius: 8.0,
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.5)),
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+
+    v.stack("image-preview-overlay", ui.Box { w: .Fill, h: .Fill, style: backdrop_st }) { mut v =>
+        // Preview keyboard shortcuts (PREVIEW-002/003/005/006/007/008/012).
+        v.key(.Escape, ui.Mods {}, .ClosePreview)
+        v.key(.Char { ch: '+' }, ui.Mods {}, .PreviewZoom { up: true })
+        v.key(.Char { ch: '=' }, ui.Mods {}, .PreviewZoom { up: true })
+        v.key(.Char { ch: '-' }, ui.Mods {}, .PreviewZoom { up: false })
+        v.key(.Char { ch: '0' }, ui.Mods {}, .PreviewReset)
+        v.key(.Char { ch: '[' }, ui.Mods {}, .PreviewPrev)
+        v.key(.Char { ch: ']' }, ui.Mods {}, .PreviewNext)
+        v.key(.PageUp, ui.Mods {}, .PreviewPrev)
+        v.key(.PageDown, ui.Mods {}, .PreviewNext)
+        v.key(.Left, ui.Mods {}, .PreviewArrow { dx: -1i32, dy: 0i32, img_w: fitted.w, img_h: fitted.h, stage_w, stage_h })
+        v.key(.Right, ui.Mods {}, .PreviewArrow { dx: 1i32, dy: 0i32, img_w: fitted.w, img_h: fitted.h, stage_w, stage_h })
+        v.key(.Up, ui.Mods {}, .PreviewArrow { dx: 0i32, dy: -1i32, img_w: fitted.w, img_h: fitted.h, stage_w, stage_h })
+        v.key(.Down, ui.Mods {}, .PreviewArrow { dx: 0i32, dy: 1i32, img_w: fitted.w, img_h: fitted.h, stage_w, stage_h })
+
+        // Clicking backdrop closes preview; wheel adjusts zoom by 25% (PREVIEW-002/006).
+        v.rect("preview-backdrop-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => {
+                    if dy < 0.0 {
+                        ui.Reply.Send(.PreviewZoom { up: true })
+                    } else if dy > 0.0 {
+                        ui.Reply.Send(.PreviewZoom { up: false })
+                    } else {
+                        ui.Reply.Take
+                    }
+                }
+                .Down { button: .Left, .. } => ui.Reply.Send(.ClosePreview)
+                _ => ui.Reply.Pass
+            }
+        }
+
+        // Stage region: top 54px, left/right 44px, bottom 42px (PREVIEW-011).
+        v.col("preview-stage", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+        }.with_pad(ui.Insets { top: 54.0, right: 44.0, bottom: 42.0, left: 44.0 })) { mut v =>
+            let img_box_st = v.style(ui.Style {
+                bg: .Some(rgba_color(0xFFFFFFu32, 0.06)),
+                radius: CONTROL_RADIUS,
+                clip_children: true,
+            })
+            let left_off = std.num.max(0.0f32, s.preview.pan_x)
+            let right_off = std.num.max(0.0f32, -s.preview.pan_x)
+            let top_off = std.num.max(0.0f32, s.preview.pan_y)
+            let bot_off = std.num.max(0.0f32, -s.preview.pan_y)
+            v.col("preview-img-frame", ui.Box {
+                w: ui_fixed(img_w),
+                h: ui_fixed(img_h),
+                align: .Center,
+                justify: .Center,
+                style: img_box_st,
+            }.with_pad(ui.Insets { top: top_off, right: right_off, bottom: bot_off, left: left_off })) { mut v =>
+                // Image interactions: double-click resets, left drag pans when >100%, never closes backdrop (PREVIEW-002/007/009).
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, clicks } => {
+                            if clicks >= 2u32 {
+                                ui.Reply.Send(.PreviewReset)
+                            } else {
+                                ui.Reply.Send(.PreviewPanStart { x: ev.x, y: ev.y })
+                            }
+                        }
+                        .Move => ui.Reply.Send(.PreviewPanMove {
+                            x: ev.x,
+                            y: ev.y,
+                            img_w: fitted.w,
+                            img_h: fitted.h,
+                            stage_w,
+                            stage_h,
+                        })
+                        .Up { button: .Left } | .Cancel => ui.Reply.Send(.PreviewPanEnd)
+                        .Wheel { dy, .. } => {
+                            if dy < 0.0 {
+                                ui.Reply.Send(.PreviewZoom { up: true })
+                            } else if dy > 0.0 {
+                                ui.Reply.Send(.PreviewZoom { up: false })
+                            } else {
+                                ui.Reply.Take
+                            }
+                        }
+                        _ => ui.Reply.Take
+                    }
+                }
+                match cache_entry {
+                    .Some(ce) => {
+                        let sid = if host == .Main { ce.main_slot_id } else { ce.editor_slot_id }
+                        if sid > 0u32 && !ce.failed {
+                            v.image("img", ui.Size { w: img_w, h: img_h }, ui.ImageId { raw: sid })
+                        } else {
+                            let err_st = v.style(ui.Style { color: .Some(rgba_color(0xFFFFFFu32, 0.78)), font: ui_font(12.5, false) })
+                            v.text("err", tr.image_load_failed, err_st)
+                        }
+                    }
+                    .None => {
+                        let lbl_st = v.style(ui.Style { color: .Some(rgba_color(0xFFFFFFu32, 0.75)), font: ui_font(12.5, false) })
+                        v.text("alt", display_attachment_name(att), lbl_st)
+                    }
+                }
+            }
+        }
+
+        // Multi-image left/right cycle arrows (omitted for single image, PREVIEW-003).
+        if s.preview.images.len() > 1u64 {
+            v.row("nav-arrows", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                align: .Center,
+                justify: .SpaceBetween,
+            }.with_pad_xy(8.0, 0.0)) { mut v =>
+                v.row("prev", ui.Box { w: ui_fixed(28.0), h: ui_fixed(28.0), align: .Center, justify: .Center, style: tb_btn }) { mut v =>
+                    v.on_click(.PreviewPrev)
+                    icon_view(mut v, "ic", .ChevronLeft, 15.0, rgb_color(0xFFFFFFu32))
+                }
+                v.row("next", ui.Box { w: ui_fixed(28.0), h: ui_fixed(28.0), align: .Center, justify: .Center, style: tb_btn }) { mut v =>
+                    v.on_click(.PreviewNext)
+                    icon_view(mut v, "ic", .ChevronRight, 15.0, rgb_color(0xFFFFFFu32))
+                }
+            }
+        }
+
+        // Top-right toolbar: 12px from top & right, 28x28 buttons (PREVIEW-011).
+        v.row("top-toolbar", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 6.0,
+            align: .Center,
+            justify: .End,
+        }.with_pad(ui.Insets { top: 12.0, right: 12.0, bottom: 0.0, left: 12.0 })) { mut v =>
+            v.row("zoom-out", ui.Box { w: ui_fixed(28.0), h: ui_fixed(28.0), align: .Center, justify: .Center, style: tb_btn }) { mut v =>
+                v.on_click(.PreviewZoom { up: false })
+                icon_view(mut v, "ic", .ZoomOut, 14.0, rgb_color(0xFFFFFFu32))
+            }
+            v.row("zoom-pct", ui.Box { w: .Hug, h: ui_fixed(28.0), align: .Center, justify: .Center, style: pill_st }) { mut v =>
+                let zs = v.style(ui.Style { color: .Some(rgb_color(0xFFFFFFu32)), font: ui_font(12.0, true) })
+                v.text("val", "${s.preview.zoom_pct}%", zs)
+            }
+            v.row("zoom-in", ui.Box { w: ui_fixed(28.0), h: ui_fixed(28.0), align: .Center, justify: .Center, style: tb_btn }) { mut v =>
+                v.on_click(.PreviewZoom { up: true })
+                icon_view(mut v, "ic", .ZoomIn, 14.0, rgb_color(0xFFFFFFu32))
+            }
+            v.row("reset", ui.Box { w: ui_fixed(28.0), h: ui_fixed(28.0), align: .Center, justify: .Center, style: tb_btn }) { mut v =>
+                v.on_click(.PreviewReset)
+                icon_view(mut v, "ic", .ResetView, 14.0, rgb_color(0xFFFFFFu32))
+            }
+            v.row("close", ui.Box { w: ui_fixed(28.0), h: ui_fixed(28.0), align: .Center, justify: .Center, style: tb_btn }) { mut v =>
+                v.on_click(.ClosePreview)
+                icon_view(mut v, "ic", .Close, 14.0, rgb_color(0xFFFFFFu32))
+            }
+        }
+
+        // Bottom-center counter badge: current / total (PREVIEW-001).
+        v.col("counter-row", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .End,
+        }.with_pad(ui.Insets { top: 0.0, right: 0.0, bottom: 10.0, left: 0.0 })) { mut v =>
+            v.row("counter-pill", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+                let cs = v.style(ui.Style { color: .Some(rgb_color(0xFFFFFFu32)), font: ui_font(12.0, false) })
+                v.text("idx", "${idx + 1u64} / ${s.preview.images.len()}", cs)
+            }
+        }
+    }
+}

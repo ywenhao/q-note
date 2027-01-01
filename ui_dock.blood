@@ -1,0 +1,94 @@
+namespace q_note
+
+// ============================================================================
+// 30x30 Floating Q Ball Window & Shared Context Menu (FEATURES.md §12)
+// ============================================================================
+
+pub fn draw_dock_window(s: AppState, mut v: ui.View<Msg>, now_ms: i64) {
+    let alpha = std.num.clamp(s.dock.fade_opacity, 0.0f32, 1.0f32)
+    let root_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.0)),
+        opacity: alpha,
+    })
+
+    v.stack("dock-root", ui.Box { w: ui_fixed(DOCK_WINDOW_SIZE), h: ui_fixed(DOCK_WINDOW_SIZE), style: root_st }) { mut v =>
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => ui.Reply.Send(.DockPointerDown {
+                    screen_x: s.dock.x + ev.x,
+                    screen_y: s.dock.y + ev.y,
+                })
+                .Move => {
+                    if s.dock.dragging {
+                        ui.Reply.Send(.DockPointerMove {
+                            screen_x: s.dock.x + ev.x,
+                            screen_y: s.dock.y + ev.y,
+                        })
+                    } else if !s.dock.hovered {
+                        ui.Reply.Send(.DockHoverEnter)
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Up { button: .Left } => ui.Reply.Send(.DockPointerUp {
+                    screen_x: s.dock.x + ev.x,
+                    screen_y: s.dock.y + ev.y,
+                    now_ms,
+                })
+                .Cancel => ui.Reply.Send(.DockPointerCancel)
+                .Leave => ui.Reply.Send(.DockHoverLeave)
+                .Down { button: .Right, .. } => ui.Reply.Send(.DockOpenMenu {
+                    x: s.dock.x + ev.x,
+                    y: s.dock.y + ev.y,
+                })
+                _ => ui.Reply.Pass
+            }
+        }
+        q_mark_view(mut v, "dock-q-mark", DOCK_WINDOW_SIZE)
+    }
+}
+
+// Shared popup menu window for 30px dock ball right-click (exact same order, wording,
+// checkmark, and separator as System Tray menu: Topmost, Switch language, Switch main, ---, Quit).
+pub fn draw_dock_menu_window(s: AppState, mut v: ui.View<Msg>, now_ms: i64) {
+    let labels = shared_menu_labels(s.settings.language, s.settings.always_on_top, true)
+    let menu_st = v.style(ui.Style {
+        bg: .Some(rgb_color(0xFFFFFFu32)),
+        border: .Some(rgba_color(0x1D2735u32, 0.16)),
+        border_w: 1.0,
+        radius: CONTROL_RADIUS,
+        pad: ui.Insets.all(4.0),
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(rgba_color(0x000000u32, 0.0)),
+        hover_bg: .Some(rgba_color(COLOR_ACCENT, 0.12)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(rgba_color(0x1D2735u32, 0.12)) })
+    let lbl_st = v.style(ui.Style { color: .Some(rgb_color(COLOR_TEXT_PRIMARY)), font: ui_font(12.5, false) })
+
+    v.col("dock-menu-root", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: menu_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .DockCloseMenu)
+        v.row("dm-topmost", ui.Box { w: .Fill, h: ui_fixed(28.0), gap: 6.0, align: .Center, style: item_st }) { mut v =>
+            v.on_click(.ToggleAlwaysOnTop)
+            if s.settings.always_on_top {
+                icon_view(mut v, "chk", .Check, 11.0, rgb_color(COLOR_ACCENT))
+            }
+            v.text("t", labels.topmost, lbl_st)
+        }
+        v.row("dm-lang", ui.Box { w: .Fill, h: ui_fixed(28.0), align: .Center, style: item_st }) { mut v =>
+            v.on_click(.ToggleLanguage)
+            v.text("t", labels.switch_language, lbl_st)
+        }
+        v.row("dm-main", ui.Box { w: .Fill, h: ui_fixed(28.0), align: .Center, style: item_st }) { mut v =>
+            v.on_click(.RestoreFromDock { keep_full: true, remember_anchor: false, now_ms })
+            v.text("t", labels.toggle_dock, lbl_st)
+        }
+        v.rect("dm-sep", ui.Box { w: .Fill, h: ui_fixed(1.0), style: sep_st })
+        v.row("dm-quit", ui.Box { w: .Fill, h: ui_fixed(28.0), align: .Center, style: item_st }) { mut v =>
+            v.on_click(.RequestQuit { now_ms })
+            v.text("t", labels.quit, lbl_st)
+        }
+    }
+}

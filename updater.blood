@@ -1,0 +1,346 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood Updater (`blood-v*` release channel)
+// Implements FEATURES.md §10 and TEST_CASES.md §14 (UPDATE-001..022).
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum BundleType {
+    Portable
+    AppImage
+    Deb
+    Rpm
+    MacApp
+    WinPortable
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdatePhase {
+    Idle
+    Checking
+    Confirming
+    Downloading
+    Preparing
+    Installing
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdateProgress {
+    pub downloaded: u64 = 0u64
+    pub total: Option<u64> = .None
+    pub percent: f32 = 0.0
+    pub finished: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum DownloadProgressEvent {
+    Started { content_length: Option<u64> }
+    Chunk { delta: i64 }
+    Finished
+}
+
+// Per FEATURES.md §10 and UPDATE-009/010:
+// - Negative increments are ignored and never reduce downloaded bytes.
+// - Known total clamps percent to [0, 100].
+// - Unknown total keeps total = .None and percent = 0 until Finished (then 100).
+pub fn reduce_update_progress(
+    current: Option<UpdateProgress>,
+    ev: DownloadProgressEvent,
+) -> UpdateProgress {
+    match ev {
+        .Started { content_length } => {
+            let valid_total: Option<u64> = match content_length {
+                .Some(n) => if n > 0u64 { .Some(n) } else { .None }
+                .None => .None
+            }
+            UpdateProgress {
+                downloaded: 0u64,
+                total: valid_total,
+                percent: 0.0,
+                finished: false,
+            }
+        }
+        .Chunk { delta } => {
+            let prev = current ?? UpdateProgress {}
+            let add = if delta > 0i64 { delta.to_u64() } else { 0u64 }
+            let next_dl = prev.downloaded + add
+            let pct = match prev.total {
+                .Some(tot) => {
+                    if tot == 0u64 { 0.0f32 }
+                    else {
+                        let raw = (next_dl.to_f64() / tot.to_f64()) * 100.0
+                        if raw > 100.0 { 100.0f32 } else if raw < 0.0 { 0.0f32 } else { raw.to_f32() }
+                    }
+                }
+                .None => 0.0f32
+            }
+            UpdateProgress {
+                downloaded: next_dl,
+                total: prev.total,
+                percent: pct,
+                finished: false,
+            }
+        }
+        .Finished => {
+            let prev = current ?? UpdateProgress {}
+            UpdateProgress {
+                downloaded: prev.total ?? prev.downloaded,
+                total: prev.total,
+                percent: 100.0,
+                finished: true,
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct UpdateAsset {
+    pub url: str
+    pub sha256: str
+    pub size: u64
+    pub format: str
+}
+
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    pub tag: str
+    pub version: str
+    pub notes: Option<str>
+    pub release_url: str
+    pub asset: Option<UpdateAsset>
+}
+
+pub fn ReleaseInfo.clone_info(r: ReleaseInfo) -> ReleaseInfo {
+    let notes_c: Option<str> = match r.notes {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let asset_c: Option<UpdateAsset> = match r.asset {
+        .Some(a) => .Some(UpdateAsset {
+            url: a.url.clone(),
+            sha256: a.sha256.clone(),
+            size: a.size,
+            format: a.format.clone(),
+        })
+        .None => .None
+    }
+    ReleaseInfo {
+        tag: r.tag.clone(),
+        version: r.version.clone(),
+        notes: move notes_c,
+        release_url: r.release_url.clone(),
+        asset: move asset_c,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = raw.trim()
+    let body: str = if s.starts_with(RELEASE_TAG_PREFIX) {
+        s[RELEASE_TAG_PREFIX.len()..s.len()].clone()
+    } else if s.starts_with("v") || s.starts_with("V") {
+        s[1u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    let parts = body.split(".")
+    if parts.len() != 3u64 { return .None }
+    let ma: Option<u64> = try std.num.parse_u64(parts[0u64])
+    let mi: Option<u64> = try std.num.parse_u64(parts[1u64])
+    let pa: Option<u64> = try std.num.parse_u64(parts[2u64])
+    let .Some(major) = ma else { return .None }
+    let .Some(minor) = mi else { return .None }
+    let .Some(patch) = pa else { return .None }
+    .Some(SemVer { major, minor, patch })
+}
+
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    let .Some(cur) = parse_semver(current) else { return false }
+    let .Some(cand) = parse_semver(candidate) else { return false }
+    if cand.major != cur.major { return cand.major > cur.major }
+    if cand.minor != cur.minor { return cand.minor > cur.minor }
+    cand.patch > cur.patch
+}
+
+// Strict release channel filter (UPDATE-005):
+// The Blood variant ONLY accepts tags starting with `blood-v` (never `v*` Tauri or `nsh-v*` tags).
+pub fn is_blood_channel_tag(tag: str) -> bool {
+    tag.starts_with(RELEASE_TAG_PREFIX) && parse_semver(tag).is_some()
+}
+
+pub fn select_best_channel_release(
+    current_version: str,
+    candidates: Vec<ReleaseInfo>,
+) -> Option<ReleaseInfo> {
+    let best: Option<ReleaseInfo> = .None
+    for cand in candidates {
+        if !is_blood_channel_tag(cand.tag) { continue }
+        if !is_newer_version(current_version, cand.version) { continue }
+        let take = match best {
+            .None => true
+            .Some(cur_best) => is_newer_version(cur_best.version, cand.version)
+        }
+        if take {
+            best = .Some(cand.clone_info())
+        }
+    }
+    best
+}
+
+pub fn current_platform_key() -> str {
+    let arch = std.os.host_arch_raw() ?? .X86_64
+    match (std.os.target(), arch) {
+        (.Linux, .X86_64) => "linux-x86_64"
+        (.Linux, .Aarch64) => "linux-aarch64"
+        (.MacOs, .Aarch64) => "darwin-aarch64"
+        (.MacOs, .X86_64) => "darwin-x86_64"
+        (.Windows, .X86_64) => "windows-x86_64"
+        _ => "unknown"
+    }
+}
+
+pub fn detect_bundle_type() -> BundleType needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return .MacApp }
+    if std.os.target() is .Windows { return .WinPortable }
+    if std.sys.Env.var_non_empty("APPIMAGE").is_some() { return .AppImage }
+    .Portable
+}
+
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    let bytes: [u8] = s
+    for i in 0u64..64u64 {
+        let b = bytes[i]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_supported_update_format(format: str) -> bool {
+    let f = ascii_lower_str(format)
+    f == "tar.xz" || f == "tar.gz" || f == "zip" || f == "binary"
+        || f == "appimage" || f == "deb" || f == "rpm"
+}
+
+// Pre-download metadata validation (FEATURES.md §10, UPDATE-008).
+pub fn validate_update_asset(asset: UpdateAsset, allow_http_local: bool) -> bool {
+    let url = asset.url.trim()
+    let scheme_ok = starts_with_ignore_ascii_case(url, "https://")
+        || (allow_http_local
+            && (starts_with_ignore_ascii_case(url, "http://127.0.0.1")
+                || starts_with_ignore_ascii_case(url, "http://localhost")))
+    if !scheme_ok || url.len() < 12u64 { return false }
+    if !is_supported_update_format(asset.format) { return false }
+    if asset.size == 0u64 || asset.size > 536_870_912u64 { return false }
+    if !is_valid_sha256_hex(asset.sha256) { return false }
+    true
+}
+
+// Post-download exact byte-size + SHA-256 verification (UPDATE-014).
+pub fn verify_downloaded_bytes(bytes: [u8], expected_size: u64, expected_sha256: str) -> bool {
+    if bytes.len != expected_size { return false }
+    let actual = std.enc.hex_str(std.crypto.sha256(bytes))
+    ascii_lower_str(actual) == ascii_lower_str(expected_sha256)
+}
+
+// Parses a `blood-latest.json` update manifest for `platform_key`.
+pub fn parse_blood_update_manifest(raw: str, platform_key: str) -> Option<ReleaseInfo> {
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let chk = c
+    if (try chk.skip_value()) is .Err { .. } { return .None }
+    if !chk.at_end() { return .None }
+    if (c.kind() ?? return .None) != .Object { return .None }
+
+    let tag = (c.get_field("tag") ?? return .None)?.as_str() ?? return .None
+    let version = (c.get_field("version") ?? return .None)?.as_str() ?? return .None
+    let notes: Option<str> = match (c.get_field("notes") ?? .None) {
+        .Some(nc) => if (nc.kind() ?? .Null) == .Str {
+            let s: Option<str> = try nc.as_str()
+            s
+        } else {
+            Option<str>.None
+        }
+        .None => Option<str>.None
+    }
+    let release_url = match (c.get_field("releaseUrl") ?? .None) {
+        .Some(rc) => if (rc.kind() ?? .Null) == .Str {
+            rc.as_str() ?? release_tag_url(version)
+        } else {
+            release_tag_url(version)
+        }
+        .None => release_tag_url(version)
+    }
+
+    let asset: Option<UpdateAsset> = .None
+    if (c.get_field("platforms") ?? .None) is .Some(pc) {
+        if (pc.kind() ?? .Null) == .Object {
+            if (pc.get_field(platform_key) ?? .None) is .Some(ac) {
+                if (ac.kind() ?? .Null) == .Object {
+                    let url = (ac.get_field("url") ?? .None)?.as_str() ?? ""
+                    let sha256 = (ac.get_field("sha256") ?? .None)?.as_str() ?? ""
+                    let size = (ac.get_field("size") ?? .None)?.as_u64() ?? 0u64
+                    let format = (ac.get_field("format") ?? .None)?.as_str() ?? ""
+                    asset = .Some(UpdateAsset {
+                        url: move url,
+                        sha256: move sha256,
+                        size,
+                        format: move format,
+                    })
+                }
+            }
+        }
+    }
+
+    .Some(ReleaseInfo {
+        tag: move tag,
+        version: move version,
+        notes: move notes,
+        release_url: move release_url,
+        asset: move asset,
+    })
+}
+
+pub fn update_confirm_description(lang: Language, bundle: BundleType) -> str {
+    let tr = strings(lang)
+    match bundle {
+        .AppImage => tr.update_confirm_appimage
+        .Deb => tr.update_confirm_deb
+        .Rpm => tr.update_confirm_rpm
+        _ => tr.update_confirm_default
+    }
+}
+
+pub fn update_installing_detail(lang: Language, bundle: BundleType) -> str {
+    let tr = strings(lang)
+    match bundle {
+        .AppImage => tr.update_installing_appimage
+        .Deb | .Rpm => tr.update_installing_package
+        _ => tr.update_installing
+    }
+}
+
+pub fn format_byte_size(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        "$bytes B"
+    } else if bytes < 1_048_576u64 {
+        let kib = bytes / 1024u64
+        "$kib KB"
+    } else {
+        let tenths = (bytes * 10u64) / 1_048_576u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        "$whole.$frac MB"
+    }
+}

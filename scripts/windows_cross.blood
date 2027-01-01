@@ -1,0 +1,250 @@
+// Pure-Blood Linux -> Windows x64 cross-builder for Q Note.
+// Run from the repository root on x86-64 Linux with Blood 0.0.30 installed.
+// Emits official Windows LLVM IR + blood0.res (embedding assets/icon.ico & VERSIONINFO)
+// and compiles/links in parallel using verified LLVM-MinGW.
+namespace q_note.windows_cross
+
+const MINGW_VERSION: str = "20261215"
+const MINGW_ARCHIVE: str = "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz"
+const MINGW_SHA256: str = "7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be"
+
+fn run(program: str, move args: Vec<str>, cwd: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let res = std.sys.Process.run_status(cmd)?
+    if !(res.status is .Code { code: 0 }) {
+        fail std.sys.io(.Invalid, "$program failed: ${std.text.join(cmd.args, " ")}")
+    }
+}
+
+fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4194304u64)
+    let h = std.crypto.Sha256.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, 4194304u64)?
+        if n == 0u64 { break }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_str(h.finish())
+}
+
+fn ensure_mingw(work_dir: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Env.var_non_empty("LLVM_MINGW_ROOT") is .Some(existing) {
+        return std.sys.Fs.resolve(existing)?
+    }
+    std.sys.Fs.make_dir_all("build/downloads")?
+    let cache = std.sys.Fs.resolve("build/downloads")?
+    let cached = std.path.join(cache, MINGW_ARCHIVE)
+    if !std.sys.Fs.exists(cached)? {
+        let dl_tmp = std.r#test.TempDir.new_in(cache, "mingw-dl")?
+        defer std.r#test.TempDir.close_quiet(move dl_tmp)
+        let dl = dl_tmp.join(MINGW_ARCHIVE)?
+        let url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$MINGW_VERSION/$MINGW_ARCHIVE"
+        run("curl", ["-fsSL", "--retry", "3", "--max-time", "300", "-o", dl.clone(), url], "")?
+        let sum = sha256_file(dl)?
+        if sum != MINGW_SHA256 {
+            fail std.sys.io(.Invalid, "LLVM-MinGW SHA-256 mismatch: $sum")
+        }
+        std.sys.Fs.rename(dl, cached)?
+    } else {
+        let sum = sha256_file(cached)?
+        if sum != MINGW_SHA256 {
+            fail std.sys.io(.Invalid, "Cached LLVM-MinGW SHA-256 mismatch: $sum")
+        }
+    }
+    let sdk = std.path.join(work_dir, "llvm-mingw")
+    std.sys.Fs.make_dir_all(sdk)?
+    run("tar", ["-xJf", cached, "--strip-components=1", "-C", sdk.clone()], "")?
+    sdk
+}
+
+fn parse_native_sources(manifest_text: str) -> Vec<str> {
+    let sources = Vec.new<str>()
+    for line in manifest_text.lines() {
+        if !line.starts_with("native-src: ") { continue }
+        let rest = line[12u64..line.len()].clone()
+        let parts = rest.split(" ")
+        if !parts.is_empty() && !parts[0u64].is_empty() {
+            sources.push(parts[0u64].clone())
+        }
+    }
+    sources
+}
+
+fn collect_include_flags(ir_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flags = Vec.new<str>()
+    let native_dir = std.path.join(ir_dir, "native")
+    if !(std.sys.Fs.exists(native_dir)?) { return flags }
+    let entries = std.sys.Fs.list(native_dir)?
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let pkg_dir = "native/${e.name}"
+        flags.push("-I$pkg_dir")
+        let win_sub = std.path.join(std.path.join(native_dir, e.name), "win")
+        if std.sys.Fs.exists(win_sub)? {
+            flags.push("-I$pkg_dir/win")
+        }
+    }
+    flags
+}
+
+fn check_batch_results(results: Vec<str>) fails { std.sys.IoError } {
+    for err in results {
+        if !err.is_empty() {
+            fail std.sys.io(.Invalid, err)
+        }
+    }
+}
+
+fn cross_build()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build")?
+    let build_dir = std.sys.Fs.resolve("build")?
+    let tmp = std.r#test.TempDir.with_prefix("q-note-win")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let work = tmp.path()
+
+    let sdk = ensure_mingw(work)?
+    let cc = std.path.join(std.path.join(sdk, "bin"), "x86_64-w64-mingw32-clang")
+    let ir_dir = std.path.join(work, "ir")
+    let obj_dir = std.path.join(ir_dir, "obj")
+
+    run(
+        "blood",
+        [
+            "build",
+            "--frozen",
+            "--release",
+            "--emit",
+            "ir",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "-o",
+            ir_dir.clone(),
+        ],
+        "",
+    )?
+    std.sys.Fs.make_dir_all(obj_dir)?
+
+    let shards = Vec.new<str>()
+    for entry in std.sys.Fs.list(ir_dir)? {
+        if entry.kind is .File && entry.name.ends_with(".ll") {
+            shards.push(entry.name.clone())
+        }
+    }
+    shards.sort()
+
+    let jobs = std.num.clamp(std.tasks.Tasks.width(), 1u64, 8u64)
+    let ir_errors = std.tasks.for_n_bounded(shards.len(), jobs) { i =>
+        let ll = shards[i].clone()
+        let obj = "obj/$ll.o"
+        let args: Vec<str> = [
+            "-Oz",
+            "-Wno-override-module",
+            "-ffp-contract=off",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-c",
+            move ll,
+            "-o",
+            move obj,
+        ]
+        try {
+            run(cc, move args, ir_dir)?
+            ""
+        } catch {
+            std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        }
+    }
+    check_batch_results(ir_errors)?
+
+    let manifest = std.sys.Fs.read_text(std.path.join(ir_dir, "MANIFEST.txt")) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "Invalid UTF-8 in MANIFEST.txt")
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let native_sources = parse_native_sources(manifest)
+    let inc_flags = collect_include_flags(ir_dir)?
+    let native_objs = Vec.with_capacity<str>(native_sources.len())
+    for i in 0u64..native_sources.len() {
+        let src = native_sources[i]
+        let base = std.path.file_name(src) ?? "native_$i.c"
+        let obj = "obj/${i}_$base.o"
+        native_objs.push(obj)
+    }
+    let native_errors = std.tasks.for_n_bounded(native_sources.len(), jobs) { i =>
+        let src = native_sources[i].clone()
+        let obj = native_objs[i].clone()
+        let args: Vec<str> = [
+            "-std=c23",
+            "-Oz",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-D_WIN32_WINNT=0x0A00",
+            "-DWINVER=0x0A00",
+            "-DNTDDI_VERSION=0x0A000006",
+            "-DWIN32_LEAN_AND_MEAN",
+            "-DNOMINMAX",
+            "-DUNICODE",
+            "-D_UNICODE",
+            "-DCOBJMACROS",
+        ]
+        for inc in inc_flags { args.push(inc.clone()) }
+        args.push("-c")
+        args.push(move src)
+        args.push("-o")
+        args.push(move obj)
+        try {
+            run(cc, move args, ir_dir)?
+            ""
+        } catch {
+            std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        }
+    }
+    check_batch_results(native_errors)?
+
+    let exe_out = std.path.join(build_dir, "q-note.exe")
+    let link_args: Vec<str> = [
+        "-Oz",
+        "-Wl,--gc-sections,--icf=safe,--stack,8388608",
+        "-Wl,-s",
+        "-o",
+        exe_out.clone(),
+    ]
+    for ll in shards { link_args.push("obj/$ll.o") }
+    for obj in native_objs { link_args.push(obj.clone()) }
+    if std.sys.Fs.exists(std.path.join(ir_dir, "blood0.res"))? {
+        link_args.push("blood0.res")
+    }
+    let libs = [
+        "-lkernel32", "-lsynchronization", "-lbcrypt", "-lws2_32",
+        "-ladvapi32", "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi",
+        "-limm32", "-lole32", "-loleaut32", "-ldxguid",
+        "-luser32", "-lgdi32", "-lshell32", "-luuid",
+    ]
+    for lib in libs { link_args.push(lib.clone()) }
+    run(cc, move link_args, ir_dir)?
+    std.sys.Stdio.write_out("Built Windows binary: $exe_out\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            cross_build()?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                1u8
+            }
+        }
+    }
+}

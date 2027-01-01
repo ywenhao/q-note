@@ -1,0 +1,81 @@
+// Pure-Blood packaged binary round-trip verification for Q Note.
+// Usage: blood run tests/roundtrip.blood -- /path/to/q-note[.exe]
+namespace q_note.roundtrip
+
+fn run_capture(program: str, move args: Vec<str>) -> (i32, str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let out = std.sys.Process.run_status(cmd)?
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        _ => -1i32
+    }
+    (code, out.stdout)
+}
+
+fn check_png_header(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    if data.len() < 64u64 {
+        fail std.sys.io(.Invalid, "PNG too small: $path (${data.len()} bytes)")
+    }
+    if data[0u64] != 137u8 || data[1u64] != 80u8 || data[2u64] != 78u8 || data[3u64] != 71u8 {
+        fail std.sys.io(.Invalid, "Invalid PNG signature in $path")
+    }
+}
+
+fn verify(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Version flag check.
+    let (v_code, v_out) = run_capture(exe, ["--version"])?
+    if v_code != 0i32 || !v_out.contains("q-note 0.3.0") {
+        fail std.sys.io(.Invalid, "--version failed: code=$v_code out='$v_out'")
+    }
+
+    // 2. Help flag check.
+    let (h_code, h_out) = run_capture(exe, ["--help"])?
+    if h_code != 0i32 || !h_out.contains("Usage:") {
+        fail std.sys.io(.Invalid, "--help failed: code=$h_code")
+    }
+
+    // 3. Unknown flag exits cleanly with code 2.
+    let (bad_code, _) = run_capture(exe, ["--no-such-flag"])?
+    if bad_code != 2i32 {
+        fail std.sys.io(.Invalid, "unknown flag returned $bad_code, expected 2")
+    }
+
+    // 4. Headless GPU screenshot checks (Linux/macOS; Windows runners without GPU can skip via env).
+    if std.os.target() is .Linux {
+        let tmp = std.r#test.TempDir.with_prefix("q-note-rt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let views = ["main", "editor", "settings", "preview", "dock"]
+        for view in views {
+            let png = tmp.join("$view.png")?
+            let (sc, _) = run_capture(exe, ["--screenshot", png.clone(), "--view", view.clone(), "--lang", "zh", "--demo"])?
+            if sc != 0i32 {
+                fail std.sys.io(.Invalid, "--screenshot --view $view exited $sc")
+            }
+            check_png_header(png)?
+        }
+    }
+
+    std.sys.Stdio.write_out("ok: roundtrip verified $exe\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1u64 {
+            std.sys.Stdio.eprintln("Usage: blood run tests/roundtrip.blood -- /path/to/q-note")
+            return 2u8
+        }
+        try {
+            verify(args[0u64])?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                1u8
+            }
+        }
+    }
+}

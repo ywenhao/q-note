@@ -1,50 +1,153 @@
-name: CI
+name: CI (Blood)
 
 on:
   push:
-    branches: [main]
+    branches: [blood]
   pull_request:
-    branches: [main]
+    branches: [blood]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  check:
-    name: Typecheck and test
-    runs-on: ubuntu-latest
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      BLOOD_CPU: generic
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+      - uses: actions/checkout@v4
         with:
-          run_install: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+          persist-credentials: false
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 lld patchelf curl unzip xz-utils libwayland-dev libxcb1-dev \
+            libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev \
+            libfontconfig1-dev libdbus-1-dev libvulkan1 mesa-vulkan-drivers fonts-noto-cjk
+          echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
         with:
-          node-version: 24
-          cache: pnpm
+          version: 0.0.30
+      - name: Install pinned Linux renderer
+        if: runner.os == 'Linux'
+        run: |
+          archive="$(blood run scripts/portable.blood -- --renderer-only)"
+          unzip -q "$archive" -d "$RUNNER_TEMP/wgpu"
+          sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/
+          sudo ldconfig
+      - name: Check, lint, and test
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check --frozen
+          blood lint --frozen
+          blood test --frozen
+          blood test --frozen --release
+          blood test --frozen --guard
+      - name: Build and verify portable package
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p build
+          blood build --frozen --release --opt z --lto full -o build/q-note
+          blood run scripts/portable.blood
+          unpacked="$RUNNER_TEMP/unpacked"
+          mkdir -p "$unpacked"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ditto -x -k dist/q-note-*.zip "$unpacked"
+            app=("$unpacked"/q-note-*/"Q Note.app/Contents/MacOS/q-note")
+          else
+            tar -xJf dist/q-note-*.tar.xz -C "$unpacked"
+            app=("$unpacked"/q-note-*/q-note)
+          fi
+          blood run tests/roundtrip.blood -- "${app[0]}"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            "${app[0]}" --screenshot build/main-zh.png --view main --lang zh --demo
+            "${app[0]}" --screenshot build/editor-zh.png --view editor --lang zh --demo
+            "${app[0]}" --screenshot build/settings-zh.png --view settings --lang zh --demo
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q-note-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.tar.xz
+            build/*.png
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Test
-        run: pnpm test
-
-  rust:
-    name: Cargo test
-    runs-on: ubuntu-latest
+  windows-cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_CPU: generic
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install host Clang for Blood script runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 curl xz-utils
+          echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
+        with:
+          version: 0.0.30
+      - run: blood pkg fetch
+      - run: blood run scripts/windows_cross.blood
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q-note-windows-binary
+          path: build/q-note.exe
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cargo test
-        run: cargo test --manifest-path src-tauri/legacy-db/Cargo.toml
-        env:
-          CARGO_TERM_COLOR: always
+  windows-package:
+    needs: windows-cross
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install Blood 0.0.30 for packaging and verification
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'blood'
+          $zip = "$dest.zip"
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-windows-x86_64.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec') {
+            throw 'Blood checksum mismatch'
+          }
+          Expand-Archive $zip -DestinationPath $dest
+          $compiler = Get-ChildItem -Recurse -Path $dest -Filter blood.exe | Select-Object -First 1
+          $compiler.DirectoryName >> $env:GITHUB_PATH
+          'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
+      - uses: actions/download-artifact@v4
+        with:
+          name: q-note-windows-binary
+          path: build
+      - run: blood run scripts/portable.blood
+      - name: Verify extracted Windows archive
+        shell: pwsh
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
+          Expand-Archive dist/q-note-windows-x86_64.zip -DestinationPath $unpacked
+          blood run tests/roundtrip.blood -- "$unpacked\q-note-windows-x86_64\q-note.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q-note-windows-2025
+          path: dist/*.zip
+          if-no-files-found: error

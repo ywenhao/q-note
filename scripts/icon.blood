@@ -1,0 +1,318 @@
+// Pure-Blood app icon generator for Q Note.
+// Renders Q Note's official #ffd150 circular badge + #18212f bold Q glyph (matching app-icon.svg)
+// with 4x4 stratified supersampling and writes assets/icon.png, assets/icon.ico, and assets/AppIcon.icns.
+namespace q_note.icon_gen
+
+@derive(Copy)
+struct Color4 {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp01((x - edge0) / (edge1 - edge0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn rgb(hex: u32, a: f32) -> Color4 {
+    Color4 {
+        r: ((hex >> 16u32) & 255u32).to_f32() / 255.0,
+        g: ((hex >> 8u32) & 255u32).to_f32() / 255.0,
+        b: (hex & 255u32).to_f32() / 255.0,
+        a,
+    }
+}
+
+fn over(dst: Color4, src: Color4) -> Color4 {
+    let sa = clamp01(src.a)
+    let da = clamp01(dst.a)
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.00001 {
+        return Color4 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+    Color4 {
+        r: (src.r * sa + dst.r * da * (1.0 - sa)) / out_a,
+        g: (src.g * sa + dst.g * da * (1.0 - sa)) / out_a,
+        b: (src.b * sa + dst.b * da * (1.0 - sa)) / out_a,
+        a: out_a,
+    }
+}
+
+// Signed distance to a circle centered at (cx, cy) with radius r.
+fn sd_circle(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    let dx = px - cx
+    let dy = py - cy
+    std.f32.sqrt(dx * dx + dy * dy) - r
+}
+
+// Approximate signed distance to an axis-aligned ellipse centered at (cx, cy) with radii (rx, ry).
+fn sd_ellipse(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    let nx = (px - cx) / rx
+    let ny = (py - cy) / ry
+    let k0 = std.f32.sqrt(nx * nx + ny * ny)
+    if k0 <= 0.00001 {
+        return -std.num.min(rx, ry)
+    }
+    let gx = (px - cx) / (rx * rx)
+    let gy = (py - cy) / (ry * ry)
+    let k1 = std.f32.sqrt(gx * gx + gy * gy)
+    k0 * (k0 - 1.0) / k1
+}
+
+// Signed distance to a convex quad (a -> b -> c -> d in clockwise screen coordinates).
+fn sd_quad(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+    dx: f32,
+    dy: f32,
+) -> f32 {
+    let xs: [f32; 4] = [ax, bx, cx, dx]
+    let ys: [f32; 4] = [ay, by, cy, dy]
+    let min_d2 = 1e18f32
+    let inside = true
+    for i in 0u64..4u64 {
+        let j = (i + 1u64) % 4u64
+        let ex = xs[j] - xs[i]
+        let ey = ys[j] - ys[i]
+        let wx = px - xs[i]
+        let wy = py - ys[i]
+        let denom = ex * ex + ey * ey
+        let t = if denom > 0.0 { clamp01((wx * ex + wy * ey) / denom) } else { 0.0 }
+        let qx = wx - ex * t
+        let qy = wy - ey * t
+        let d2 = qx * qx + qy * qy
+        if d2 < min_d2 { min_d2 = d2 }
+        // In screen coords (y down), clockwise winding gives cross(e, w) >= 0 inside.
+        let cross = ex * wy - ey * wx
+        if cross < 0.0 { inside = false }
+    }
+    let dist = std.f32.sqrt(min_d2)
+    if inside { -dist } else { dist }
+}
+
+// Samples Q Note icon in [0, 1024] coordinate space matching app-icon.svg.
+fn sample_icon(x: f32, y: f32, px_size: f32) -> Color4 {
+    let aa = std.num.max(0.8f32, 0.85f32 * px_size)
+    let out = Color4 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+    // 1. Official #ffd150 circular background (cx=512, cy=512, r=492).
+    let d_bg = sd_circle(x, y, 512.0, 512.0, 492.0)
+    let bg_cov = 1.0 - smoothstep(-aa, aa, d_bg)
+    if bg_cov <= 0.0001 {
+        return out
+    }
+    out = over(out, rgb(0xFFD150u32, bg_cov))
+
+    // 2. Official #18212f bold Q glyph: outer bowl + inner cutout + diagonal tail.
+    let d_outer = sd_ellipse(x, y, 512.0, 512.0, 277.0, 277.0)
+    let d_inner = sd_ellipse(x, y, 512.5, 513.0, 143.5, 147.0)
+    let d_ring = std.num.max(d_outer, -d_inner)
+
+    // Diagonal tail matching app-icon.svg vertices: (648, 690) -> (724, 622) -> (866.6, 710.8) -> (787.5, 825.3).
+    let d_tail = sd_quad(
+        x, y,
+        724.0, 622.0,
+        866.6, 710.8,
+        787.5, 825.3,
+        648.0, 718.0,
+    )
+    let d_q = std.num.min(d_ring, d_tail)
+    let q_cov = (1.0 - smoothstep(-aa, aa, d_q)) * bg_cov
+    if q_cov > 0.0001 {
+        out = over(out, rgb(0x18212Fu32, q_cov))
+    }
+    out
+}
+
+fn to_byte(v: f32) -> u8 {
+    let clamped = clamp01(v)
+    let scaled = clamped * 255.0 + 0.5
+    if scaled >= 255.0 { 255u8 } else { scaled.to_u8() }
+}
+
+// 4x4 stratified supersampling per pixel for crisp edges at every resolution.
+fn render_rgba(size: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(size * size * 4u64)
+    let inv = 1024.0f32 / size.to_f32()
+    let sub: [f32; 4] = [0.125, 0.375, 0.625, 0.875]
+    for py in 0u64..size {
+        for px in 0u64..size {
+            let sr = 0.0f32
+            let sg = 0.0f32
+            let sb = 0.0f32
+            let sa = 0.0f32
+            for sy in 0u64..4u64 {
+                let y = (py.to_f32() + sub[sy]) * inv
+                for sx in 0u64..4u64 {
+                    let x = (px.to_f32() + sub[sx]) * inv
+                    let c = sample_icon(x, y, inv)
+                    sr += c.r * c.a
+                    sg += c.g * c.a
+                    sb += c.b * c.a
+                    sa += c.a
+                }
+            }
+            let alpha = sa / 16.0
+            if alpha <= 0.0001 {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            } else {
+                out.push(to_byte(sr / sa))
+                out.push(to_byte(sg / sa))
+                out.push(to_byte(sb / sa))
+                out.push(to_byte(alpha))
+            }
+        }
+    }
+    out
+}
+
+fn crc32(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..data.len {
+        crc = crc ^ data[i].to_u32()
+        for _bit in 0u64..8u64 {
+            let mask = if (crc & 1u32) != 0u32 { 0xEDB88320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+fn push_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len.to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len)
+    crc_buf.push_bytes(tag)
+    crc_buf.push_bytes(payload)
+    out.push_bytes(crc_buf.view_of())
+    out.push_u32_be(crc32(crc_buf.view_of()))
+}
+
+fn encode_png(size: u64, rgba: [u8]) -> Vec<u8> {
+    let row_bytes = size * 4u64
+    let raw = std.bytes.Bytes.with_capacity(size * (row_bytes + 1u64))
+    for y in 0u64..size {
+        raw.push_byte(1u8)
+        let off = y * row_bytes
+        for x in 0u64..row_bytes {
+            let cur = rgba[off + x]
+            let left = if x >= 4u64 { rgba[off + x - 4u64] } else { 0u8 }
+            raw.push_byte(cur.wrapping_sub(left))
+        }
+    }
+    let idat = std.compress.deflate.deflate_zlib_level(raw.view_of(), 9u8)
+    let png = std.bytes.Bytes.with_capacity(64u64 + idat.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    png.push_bytes(sig)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(size.to_u32())
+    ihdr.push_u32_be(size.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_chunk(mut png, "IHDR", ihdr.view_of())
+    push_chunk(mut png, "IDAT", idat.view_of())
+    push_chunk(mut png, "IEND", "")
+    std.bytes.Bytes.into_vec(move png)
+}
+
+fn encode_ico(sizes: [u64], images: Vec<Vec<u8>>) -> Vec<u8> {
+    let count = sizes.len
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(count.to_u16())
+    let offset = 6u64 + count * 16u64
+    for i in 0u64..count {
+        let dim = if sizes[i] >= 256u64 { 0u8 } else { sizes[i].to_u8() }
+        let len = images[i].len()
+        out.push_byte(dim)
+        out.push_byte(dim)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u16_le(1u16)
+        out.push_u16_le(32u16)
+        out.push_u32_le(len.to_u32())
+        out.push_u32_le(offset.to_u32())
+        offset += len
+    }
+    for i in 0u64..count {
+        out.push_bytes(images[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn encode_icns(chunks: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let total = 8u64
+    for (_tag, data) in chunks {
+        total += 8u64 + data.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("icns")
+    out.push_u32_be(total.to_u32())
+    for (tag, data) in chunks {
+        out.push_str(tag)
+        out.push_u32_be((8u64 + data.len()).to_u32())
+        out.push_bytes(data.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn generate(out_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let ico_sizes: [u64; 5] = [16u64, 32u64, 48u64, 64u64, 256u64]
+    let ico_pngs = Vec.with_capacity<Vec<u8>>(5u64)
+    for i in 0u64..5u64 {
+        let s = ico_sizes[i]
+        let rgba = render_rgba(s)
+        ico_pngs.push(encode_png(s, rgba.view_of()))
+    }
+    let png_256 = ico_pngs[4u64].clone()
+    let ico = encode_ico(ico_sizes, ico_pngs)
+    std.sys.Fs.write(std.path.join(out_dir, "icon.ico"), ico)?
+    std.sys.Fs.write(std.path.join(out_dir, "icon.png"), png_256)?
+
+    let png_128 = encode_png(128u64, render_rgba(128u64).view_of())
+    let png_512 = encode_png(512u64, render_rgba(512u64).view_of())
+    let icns = encode_icns([
+        ("ic07", move png_128),
+        ("ic08", move png_256),
+        ("ic09", move png_512),
+    ])
+    std.sys.Fs.write(std.path.join(out_dir, "AppIcon.icns"), icns)?
+    std.sys.Stdio.write_out("Generated Q Note icon assets in $out_dir\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out_dir = if args.len() >= 1u64 { args[0u64].clone() } else { "assets" }
+        try {
+            generate(out_dir)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                1u8
+            }
+        }
+    }
+}

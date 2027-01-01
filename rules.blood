@@ -1,0 +1,886 @@
+namespace q_note
+
+// ============================================================================
+// Pure deterministic product rules (FEATURES.md §§2-15)
+// ============================================================================
+
+pub fn ascii_lower_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len < pb.len { return false }
+    for i in 0u64..pb.len {
+        let a = sb[i]
+        let b = pb[i]
+        let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl { return false }
+    }
+    true
+}
+
+// ============================================================================
+// 1. Note ordering & drag-reorder rules (FEATURES.md §5.1, ORDER-001..010)
+// ============================================================================
+
+pub fn compare_notes(a: Note, b: Note) -> std.Ordering {
+    if a.pinned != b.pinned {
+        return if a.pinned { .Less } else { .Greater }
+    }
+    if a.sort_order != b.sort_order {
+        return if a.sort_order < b.sort_order { .Less } else { .Greater }
+    }
+    if a.updated_at != b.updated_at {
+        return if a.updated_at > b.updated_at { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+pub fn sort_notes(notes: Vec<Note>) -> Vec<Note> {
+    let out = clone_notes(notes)
+    out.sort_by { a, b => compare_notes(a, b) }
+    out
+}
+
+pub fn get_top_sort_order(notes: Vec<Note>, pinned: bool) -> i64 {
+    let found = false
+    let min_order = 0i64
+    for n in notes {
+        if n.pinned == pinned {
+            if !found || n.sort_order < min_order {
+                min_order = n.sort_order
+                found = true
+            }
+        }
+    }
+    if !found { 0i64 } else { min_order - 1i64 }
+}
+
+pub fn normalize_manual_order(notes: Vec<Note>) -> Vec<Note> {
+    let out = Vec.with_capacity<Note>(notes.len())
+    for n in notes {
+        if n.pinned { out.push(n.clone_note()) }
+    }
+    for n in notes {
+        if !n.pinned { out.push(n.clone_note()) }
+    }
+    for i in 0u64..out.len() {
+        out[i].sort_order = i.to_i64()
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum DropPlacement {
+    Before
+    After
+}
+
+// Reorders `dragged_id` relative to `target_id`. Adopts `target_id`'s pinned state
+// when crossing the pinned/unpinned boundary and normalizes sequential sort_order.
+// Returns `.None` when the drop is a no-op or invalid (missing id or self-drop).
+pub fn reorder_notes_drop(
+    notes: Vec<Note>,
+    dragged_id: str,
+    target_id: str,
+    placement: DropPlacement,
+) -> Option<Vec<Note>> {
+    if dragged_id == target_id { return .None }
+    let ordered = sort_notes(notes)
+    let dragged_idx: Option<u64> = .None
+    let target_idx: Option<u64> = .None
+    for i in 0u64..ordered.len() {
+        if ordered[i].id == dragged_id { dragged_idx = .Some(i) }
+        if ordered[i].id == target_id { target_idx = .Some(i) }
+    }
+    let .Some(d_ix) = dragged_idx else { return .None }
+    let .Some(t_ix) = target_idx else { return .None }
+
+    let target_pinned = ordered[t_ix].pinned
+    let moved = ordered[d_ix].clone_note()
+    moved.pinned = target_pinned
+
+    let rebuilt = Vec.with_capacity<Note>(ordered.len())
+    for i in 0u64..ordered.len() {
+        if i == d_ix { continue }
+        if i == t_ix && placement == .Before {
+            rebuilt.push(moved.clone_note())
+        }
+        rebuilt.push(ordered[i].clone_note())
+        if i == t_ix && placement == .After {
+            rebuilt.push(moved.clone_note())
+        }
+    }
+    let normalized = normalize_manual_order(rebuilt)
+    // Check if anything actually changed (order or pinned state).
+    let changed = false
+    if normalized.len() != ordered.len() {
+        changed = true
+    } else {
+        for i in 0u64..normalized.len() {
+            if normalized[i].id != ordered[i].id || normalized[i].pinned != ordered[i].pinned {
+                changed = true
+                break
+            }
+        }
+    }
+    if !changed { return .None }
+    .Some(normalized)
+}
+
+// ============================================================================
+// 2. Attachment classification & copy resolution (FEATURES.md §5.3, §6.3)
+// ============================================================================
+
+pub fn strip_url_query_and_fragment(value: str) -> str {
+    let bytes: [u8] = value
+    for i in 0u64..bytes.len {
+        if bytes[i] == 63u8 || bytes[i] == 35u8 {
+            return value[0u64..i].clone()
+        }
+    }
+    value.clone()
+}
+
+pub fn last_path_segment(value: str) -> str {
+    let clean = strip_url_query_and_fragment(value)
+    let bytes: [u8] = clean
+    let end = bytes.len
+    while end > 0u64 && (bytes[end - 1u64] == 47u8 || bytes[end - 1u64] == 92u8) {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let start = end
+    while start > 0u64 && bytes[start - 1u64] != 47u8 && bytes[start - 1u64] != 92u8 {
+        start -= 1u64
+    }
+    clean[start..end].clone()
+}
+
+pub fn file_extension_lower(value: str) -> str {
+    let seg = last_path_segment(value)
+    let bytes: [u8] = seg
+    let i = bytes.len
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 46u8 {
+            if i == 0u64 || i + 1u64 >= bytes.len { return "" }
+            return ascii_lower_str(seg[(i + 1u64)..bytes.len].clone())
+        }
+    }
+    ""
+}
+
+// Exact 8 image extensions per FEATURES.md §6.3 and ATTACH-004:
+// avif, bmp, gif, jpeg, jpg, png, svg, webp (case-insensitive, stripping ? and #).
+pub fn is_likely_image_path(value: str) -> bool {
+    let ext = file_extension_lower(value)
+    ext == "avif"
+        || ext == "bmp"
+        || ext == "gif"
+        || ext == "jpeg"
+        || ext == "jpg"
+        || ext == "png"
+        || ext == "svg"
+        || ext == "webp"
+}
+
+pub fn infer_attachment_kind(source: AttachmentSource, value: str) -> AttachmentKind {
+    match source {
+        .Data => {
+            if starts_with_ignore_ascii_case(value, "data:image/") {
+                .Image
+            } else {
+                .File
+            }
+        }
+        .Url | .Path => {
+            if is_likely_image_path(value) { .Image } else { .File }
+        }
+    }
+}
+
+pub fn infer_attachment_source(value: str) -> AttachmentSource {
+    if starts_with_ignore_ascii_case(value, "http://")
+        || starts_with_ignore_ascii_case(value, "https://")
+    {
+        .Url
+    } else if starts_with_ignore_ascii_case(value, "data:") {
+        .Data
+    } else {
+        .Path
+    }
+}
+
+pub fn mime_for_image_ext(ext: str) -> str {
+    let low = ascii_lower_str(ext)
+    if low == "png" { "image/png" }
+    else if low == "jpg" || low == "jpeg" { "image/jpeg" }
+    else if low == "gif" { "image/gif" }
+    else if low == "webp" { "image/webp" }
+    else if low == "bmp" { "image/bmp" }
+    else if low == "svg" { "image/svg+xml" }
+    else if low == "avif" { "image/avif" }
+    else { "application/octet-stream" }
+}
+
+pub fn display_attachment_name(att: NoteAttachment) -> str {
+    if att.name is .Some(n) && !n.is_empty() {
+        return n.clone()
+    }
+    if att.source != .Data {
+        let seg = last_path_segment(att.value)
+        if !seg.is_empty() { return seg }
+    }
+    att.value.clone()
+}
+
+// Classifies manual input in editor media field (ATTACH-003, ATTACH-004).
+// Trims leading/trailing whitespace; empty input returns `.None`.
+pub fn classify_manual_media(
+    raw: str,
+    id: str,
+    created_at: i64,
+) -> Option<NoteAttachment> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let source = infer_attachment_source(trimmed)
+    let kind = infer_attachment_kind(source, trimmed)
+    let name: Option<str> = if source == .Data {
+        .None
+    } else {
+        let seg = last_path_segment(trimmed)
+        if seg.is_empty() { .None } else { .Some(seg) }
+    }
+    .Some(NoteAttachment {
+        id: id.clone(),
+        kind,
+        source,
+        value: trimmed.clone(),
+        name: move name,
+        created_at,
+    })
+}
+
+priv fn collect_web_drop_url(
+    raw: str,
+    mut seen: Set<str>,
+    mut image_urls: Vec<str>,
+    mut other_urls: Vec<str>,
+) {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("#") { return }
+    if !starts_with_ignore_ascii_case(t, "http://")
+        && !starts_with_ignore_ascii_case(t, "https://")
+    {
+        return
+    }
+    if seen.contains(t) { return }
+    let _ = seen.insert(t.clone())
+    if is_likely_image_path(t) {
+        image_urls.push(t.clone())
+    } else {
+        other_urls.push(t.clone())
+    }
+}
+
+// Parses web drag-and-drop representations per FEATURES.md §6.3 and ATTACH-006/007:
+// 1) Prefer image URLs (from html_img_urls, uri_list, plain_text), deduplicating within drop
+// 2) Else plain URLs (http/https), skipping `#` comments and blank lines in uri-list
+// 3) Else fall back to file object attachments.
+pub fn resolve_web_drop(
+    html_img_urls: Vec<str>,
+    uri_list_raw: str,
+    plain_text: str,
+    fallback_files: Vec<NoteAttachment>,
+    id_prefix: str,
+    created_at: i64,
+) -> Vec<NoteAttachment> {
+    let image_urls = Vec.new<str>()
+    let other_urls = Vec.new<str>()
+    let seen = Set.new<str>()
+
+    for u in html_img_urls {
+        let t = u.trim()
+        if !t.is_empty()
+            && (starts_with_ignore_ascii_case(t, "http://")
+                || starts_with_ignore_ascii_case(t, "https://"))
+            && !seen.contains(t)
+        {
+            let _ = seen.insert(t.clone())
+            image_urls.push(t.clone())
+        }
+    }
+    for line in uri_list_raw.lines() {
+        collect_web_drop_url(line, mut seen, mut image_urls, mut other_urls)
+    }
+    collect_web_drop_url(plain_text, mut seen, mut image_urls, mut other_urls)
+
+    let out = Vec.new<NoteAttachment>()
+    if !image_urls.is_empty() {
+        for i in 0u64..image_urls.len() {
+            let u = image_urls[i]
+            let seg = last_path_segment(u)
+            out.push(NoteAttachment {
+                id: "${id_prefix}_img_${i}",
+                kind: .Image,
+                source: .Url,
+                value: u.clone(),
+                name: if seg.is_empty() { .None } else { .Some(seg) },
+                created_at: created_at + i.to_i64(),
+            })
+        }
+        return out
+    }
+    if !other_urls.is_empty() {
+        for i in 0u64..other_urls.len() {
+            let u = other_urls[i]
+            let seg = last_path_segment(u)
+            out.push(NoteAttachment {
+                id: "${id_prefix}_url_${i}",
+                kind: infer_attachment_kind(.Url, u),
+                source: .Url,
+                value: u.clone(),
+                name: if seg.is_empty() { .None } else { .Some(seg) },
+                created_at: created_at + i.to_i64(),
+            })
+        }
+        return out
+    }
+    clone_attachments(fallback_files)
+}
+
+// Per FEATURES.md §5.3 and COPY-001..003:
+// Non-empty trimmed content -> copy full verbatim content.
+// Blank/empty content -> join all attachments' `value` in original order with `\n`.
+// Neither -> `.None` (clipboard stays untouched).
+pub fn resolve_copy_text(note: Note) -> Option<str> {
+    if !note.content.trim().is_empty() {
+        return .Some(note.content.clone())
+    }
+    if note.attachments.is_empty() {
+        return .None
+    }
+    let vals = Vec.with_capacity<str>(note.attachments.len())
+    for att in note.attachments {
+        vals.push(att.value.clone())
+    }
+    .Some(std.text.join(vals, "\n"))
+}
+
+// Trims leading/trailing whitespace on save while keeping internal spaces and line breaks (EDIT-007/008).
+pub fn normalize_save_content(raw: str) -> str {
+    raw.trim()
+}
+
+pub fn draft_is_empty_for_save(draft: NoteDraft) -> bool {
+    normalize_save_content(draft.content).is_empty() && draft.attachments.is_empty()
+}
+
+// ============================================================================
+// 3. Card layout height math (FEATURES.md §5.2, CARD-001..008)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CardLayout {
+    pub total_lines: u64
+    pub default_lines: u64
+    pub visible_lines: u64
+    pub default_text_h: f32
+    pub max_text_h: f32
+    pub visible_text_h: f32
+    pub visible_images: u64
+    pub visible_files: u64
+    pub has_text_row: bool
+    pub truncated: bool
+    pub outer_h: f32
+}
+
+pub fn count_attachment_kinds(attachments: Vec<NoteAttachment>) -> (u64, u64) {
+    let imgs = 0u64
+    let files = 0u64
+    for a in attachments {
+        match a.kind {
+            .Image => imgs += 1u64
+            .File => files += 1u64
+        }
+    }
+    (imgs, files)
+}
+
+pub fn compute_card_layout(
+    has_content: bool,
+    wrapped_lines: u64,
+    saved_text_height: Option<i64>,
+    image_count: u64,
+    file_count: u64,
+) -> CardLayout {
+    let vis_imgs = std.num.min(image_count, CARD_MAX_VISIBLE_IMAGES)
+    let vis_files = std.num.min(file_count, CARD_MAX_VISIBLE_FILES)
+    // Empty content with images displays localized "Image note" placeholder (1 line).
+    let has_text_row = has_content || vis_imgs > 0u64
+    let total_lines = if !has_text_row {
+        0u64
+    } else if !has_content {
+        1u64
+    } else if wrapped_lines == 0u64 {
+        1u64
+    } else {
+        wrapped_lines
+    }
+    let default_lines = if !has_text_row {
+        0u64
+    } else if total_lines < 2u64 {
+        total_lines
+    } else {
+        2u64
+    }
+    let default_text_h = default_lines.to_f32() * CARD_LINE_HEIGHT
+    let max_text_h = total_lines.to_f32() * CARD_LINE_HEIGHT
+
+    let visible_lines = default_lines
+    if has_content {
+        if saved_text_height is .Some(raw_h) && raw_h > 0i64 {
+            let requested = ((raw_h + 11i64) / 22i64).to_u64()
+            visible_lines = std.num.clamp(requested, default_lines, total_lines)
+        }
+    }
+    let visible_text_h = visible_lines.to_f32() * CARD_LINE_HEIGHT
+    let truncated = has_content && visible_lines < total_lines
+
+    let content_h = 0.0f32
+    let has_prev = false
+    if has_text_row {
+        content_h += visible_text_h
+        has_prev = true
+    }
+    if vis_imgs > 0u64 {
+        if has_prev { content_h += CARD_SECTION_GAP }
+        content_h += CARD_IMAGE_H
+        has_prev = true
+    }
+    if vis_files > 0u64 {
+        if has_prev { content_h += CARD_SECTION_GAP }
+        content_h += vis_files.to_f32() * CARD_FILE_H
+            + (vis_files - 1u64).to_f32() * CARD_FILE_GAP
+    }
+    let outer_h = CARD_PAD_TOP + content_h + CARD_PAD_BOTTOM
+
+    CardLayout {
+        total_lines,
+        default_lines,
+        visible_lines,
+        default_text_h,
+        max_text_h,
+        visible_text_h,
+        visible_images: vis_imgs,
+        visible_files: vis_files,
+        has_text_row,
+        truncated,
+        outer_h,
+    }
+}
+
+// Computes snapped line-stepped textHeight during drag-resize (CARD-004).
+pub fn step_card_text_height(
+    start_h: f32,
+    delta_y: f32,
+    min_h: f32,
+    max_h: f32,
+) -> i64 {
+    let raw = start_h + delta_y
+    let snapped_lines = ((raw / CARD_LINE_HEIGHT) + 0.5).floor()
+    let snapped = snapped_lines * CARD_LINE_HEIGHT
+    let clamped = std.num.clamp(snapped, min_h, max_h)
+    (clamped + 0.5).to_i64()
+}
+
+// ============================================================================
+// 4. Window placement, clamping, and context menus (FEATURES.md §§3, 5.4, 6.1)
+// ============================================================================
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo { lo }
+    else if v < lo { lo }
+    else if v > hi { hi }
+    else { v }
+}
+
+pub fn effective_max_size(max_sz: ScreenSize, work: Option<ScreenRect>) -> ScreenSize {
+    match work {
+        .Some(wa) => ScreenSize {
+            w: std.num.max(1.0f32, std.num.min(max_sz.w, wa.w)),
+            h: std.num.max(1.0f32, std.num.min(max_sz.h, wa.h)),
+        }
+        .None => max_sz
+    }
+}
+
+pub fn clamp_window_size(
+    size: ScreenSize,
+    min_sz: ScreenSize,
+    max_sz: ScreenSize,
+    work: Option<ScreenRect>,
+) -> ScreenSize {
+    let eff = effective_max_size(max_sz, work)
+    let hi_w = std.num.max(min_sz.w, eff.w)
+    let hi_h = std.num.max(min_sz.h, eff.h)
+    ScreenSize {
+        w: clamp_f32(size.w, min_sz.w, hi_w).round(),
+        h: clamp_f32(size.h, min_sz.h, hi_h).round(),
+    }
+}
+
+// Main window launch position: right edge minus 40px, vertically centered, clamped to work area (BOOT-003).
+pub fn compute_main_launch_origin(win_size: ScreenSize, work: ScreenRect) -> ScreenPoint {
+    let target_x = work.x + work.w - win_size.w - MAIN_LAUNCH_RIGHT_GAP
+    let target_y = work.y + (work.h - win_size.h) / 2.0
+    let max_x = work.x + std.num.max(0.0f32, work.w - win_size.w)
+    let max_y = work.y + std.num.max(0.0f32, work.h - win_size.h)
+    ScreenPoint {
+        x: clamp_f32(target_x, work.x, max_x).round(),
+        y: clamp_f32(target_y, work.y, max_y).round(),
+    }
+}
+
+// Editor window position: 12px left of main window, vertically centered, clamped to work area (EDIT-001/002).
+pub fn compute_editor_origin(
+    main_origin: ScreenPoint,
+    main_size: ScreenSize,
+    editor_size: ScreenSize,
+    work: ScreenRect,
+) -> ScreenPoint {
+    let target_x = main_origin.x - editor_size.w - EDITOR_MAIN_GAP
+    let target_y = main_origin.y + (main_size.h - editor_size.h) / 2.0
+    let max_x = work.x + std.num.max(0.0f32, work.w - editor_size.w)
+    let max_y = work.y + std.num.max(0.0f32, work.h - editor_size.h)
+    ScreenPoint {
+        x: clamp_f32(target_x, work.x, max_x).round(),
+        y: clamp_f32(target_y, work.y, max_y).round(),
+    }
+}
+
+// Context menu position clamping per FEATURES.md §5.4 and MENU-003.
+pub fn clamp_menu_axis(requested: f32, menu_size: f32, viewport_size: f32, margin: f32) -> f32 {
+    if viewport_size < menu_size + margin * 2.0 {
+        return 0.0
+    }
+    clamp_f32(requested, margin, viewport_size - menu_size - margin)
+}
+
+pub fn clamp_context_menu_position(
+    x: f32,
+    y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    vp_w: f32,
+    vp_h: f32,
+    margin: f32,
+) -> ScreenPoint {
+    ScreenPoint {
+        x: clamp_menu_axis(x, menu_w, vp_w, margin),
+        y: clamp_menu_axis(y, menu_h, vp_h, margin),
+    }
+}
+
+// ============================================================================
+// 5. Floating 30px Q ball & edge-dock rules (FEATURES.md §12, DOCK-001..025)
+// ============================================================================
+
+// Strictly `> 4.0px` Euclidean distance counts as drag; `<= 4.0px` counts as click (DOCK-002).
+pub fn dock_exceeds_drag_threshold(dx: f32, dy: f32) -> bool {
+    let dist_sq = dx * dx + dy * dy
+    dist_sq > (DOCK_DRAG_THRESHOLD * DOCK_DRAG_THRESHOLD)
+}
+
+// Clamps full 30x30 dock ball origin inside current monitor work area (DOCK-005).
+pub fn clamp_dock_origin(origin: ScreenPoint, work: ScreenRect) -> ScreenPoint {
+    let max_x = work.x + std.num.max(0.0f32, work.w - DOCK_WINDOW_SIZE)
+    let max_y = work.y + std.num.max(0.0f32, work.h - DOCK_WINDOW_SIZE)
+    ScreenPoint {
+        x: clamp_f32(origin.x, work.x, max_x),
+        y: clamp_f32(origin.y, work.y, max_y),
+    }
+}
+
+// Target dock position when collapsing from main window without a cached edge anchor:
+// aligns with the bottom-right Q button of the main window, clamped to work area.
+pub fn compute_dock_initial_origin(
+    main_origin: ScreenPoint,
+    main_size: ScreenSize,
+    work: ScreenRect,
+) -> ScreenPoint {
+    let raw = ScreenPoint {
+        x: main_origin.x + main_size.w - DOCK_WINDOW_SIZE - 14.0,
+        y: main_origin.y + main_size.h - DOCK_WINDOW_SIZE - 22.0,
+    }
+    clamp_dock_origin(raw, work)
+}
+
+// Edge snap detection per FEATURES.md §12.2 and DOCK-006/007:
+// Inclusive 28px boundary; tie-breaker strictly Left -> Right -> Top -> Bottom.
+pub fn detect_dock_snap_edge(origin: ScreenPoint, work: ScreenRect) -> Option<DockEdge> {
+    let d_left = origin.x - work.x
+    let d_right = (work.x + work.w) - (origin.x + DOCK_WINDOW_SIZE)
+    let d_top = origin.y - work.y
+    let d_bottom = (work.y + work.h) - (origin.y + DOCK_WINDOW_SIZE)
+
+    let best_dist = DOCK_SNAP_THRESHOLD + 1.0
+    let best: Option<DockEdge> = .None
+    if d_left <= DOCK_SNAP_THRESHOLD && d_left < best_dist {
+        best_dist = d_left
+        best = .Some(.Left)
+    }
+    if d_right <= DOCK_SNAP_THRESHOLD && d_right < best_dist {
+        best_dist = d_right
+        best = .Some(.Right)
+    }
+    if d_top <= DOCK_SNAP_THRESHOLD && d_top < best_dist {
+        best_dist = d_top
+        best = .Some(.Top)
+    }
+    if d_bottom <= DOCK_SNAP_THRESHOLD && d_bottom < best_dist {
+        best = .Some(.Bottom)
+    }
+    best
+}
+
+// Full revealed origin aligned flush to `edge` along the current work area.
+pub fn dock_revealed_origin(origin: ScreenPoint, edge: DockEdge, work: ScreenRect) -> ScreenPoint {
+    let clamped = clamp_dock_origin(origin, work)
+    match edge {
+        .Left => ScreenPoint { x: work.x, y: clamped.y }
+        .Right => ScreenPoint { x: work.x + work.w - DOCK_WINDOW_SIZE, y: clamped.y }
+        .Top => ScreenPoint { x: clamped.x, y: work.y }
+        .Bottom => ScreenPoint { x: clamped.x, y: work.y + work.h - DOCK_WINDOW_SIZE }
+    }
+}
+
+// Half-hidden origin shifted 15px outside `edge` (DOCK-008).
+pub fn dock_half_hidden_origin(origin: ScreenPoint, edge: DockEdge, work: ScreenRect) -> ScreenPoint {
+    let rev = dock_revealed_origin(origin, edge, work)
+    match edge {
+        .Left => ScreenPoint { x: rev.x - DOCK_HALF_OFFSET, y: rev.y }
+        .Right => ScreenPoint { x: rev.x + DOCK_HALF_OFFSET, y: rev.y }
+        .Top => ScreenPoint { x: rev.x, y: rev.y - DOCK_HALF_OFFSET }
+        .Bottom => ScreenPoint { x: rev.x, y: rev.y + DOCK_HALF_OFFSET }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClipRegion {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+// Windows SetWindowRgn visible half-rect in physical pixels so hidden half never bleeds
+// onto an adjacent monitor (DOCK-008).
+pub fn dock_clip_region(edge: DockEdge, scale: f32) -> ClipRegion {
+    let full = (DOCK_WINDOW_SIZE * scale).round().to_i32()
+    let half = (DOCK_HALF_OFFSET * scale).round().to_i32()
+    match edge {
+        .Left => ClipRegion { left: half, top: 0i32, right: full, bottom: full }
+        .Right => ClipRegion { left: 0i32, top: 0i32, right: full - half, bottom: full }
+        .Top => ClipRegion { left: 0i32, top: half, right: full, bottom: full }
+        .Bottom => ClipRegion { left: 0i32, top: 0i32, right: full, bottom: full - half }
+    }
+}
+
+// Exact 5-minute inclusive TTL boundary (DOCK-015: 300000ms valid, 300001ms expired).
+pub fn dock_anchor_is_valid(cache: DockAnchorCache, now_ms: i64) -> bool {
+    let elapsed = now_ms - cache.saved_at_ms
+    elapsed >= 0i64 && elapsed <= DOCK_ANCHOR_TTL_MS.to_i64()
+}
+
+// ============================================================================
+// 6. Image Preview math (FEATURES.md §7, PREVIEW-001..013)
+// ============================================================================
+
+pub fn preview_clamp_zoom(zoom_pct: i64) -> i64 {
+    std.num.clamp(zoom_pct, PREVIEW_ZOOM_MIN, PREVIEW_ZOOM_MAX)
+}
+
+pub fn preview_step_zoom(zoom_pct: i64, up: bool) -> i64 {
+    let delta = if up { PREVIEW_ZOOM_STEP } else { -PREVIEW_ZOOM_STEP }
+    preview_clamp_zoom(zoom_pct + delta)
+}
+
+pub fn preview_cycle_index(current: u64, count: u64, next: bool) -> u64 {
+    if count <= 1u64 { return 0u64 }
+    if next {
+        (current + 1u64) % count
+    } else if current == 0u64 {
+        count - 1u64
+    } else {
+        current - 1u64
+    }
+}
+
+// Exact pan bounds formula per FEATURES.md §7 and PREVIEW-010:
+// max_x = max((W * z - S) / 2, 0) + 80; at z <= 1.0 returns (0, 0).
+pub fn preview_pan_limits(
+    img_w: f32,
+    img_h: f32,
+    stage_w: f32,
+    stage_h: f32,
+    zoom_pct: i64,
+) -> (f32, f32) {
+    if zoom_pct <= 100i64 {
+        return (0.0, 0.0)
+    }
+    let z = zoom_pct.to_f32() / 100.0
+    let ox = std.num.max((img_w * z - stage_w) / 2.0, 0.0) + PREVIEW_PAN_OVERSHOOT
+    let oy = std.num.max((img_h * z - stage_h) / 2.0, 0.0) + PREVIEW_PAN_OVERSHOOT
+    (ox, oy)
+}
+
+pub fn preview_clamp_pan(
+    pan_x: f32,
+    pan_y: f32,
+    img_w: f32,
+    img_h: f32,
+    stage_w: f32,
+    stage_h: f32,
+    zoom_pct: i64,
+) -> (f32, f32) {
+    if zoom_pct <= 100i64 {
+        return (0.0, 0.0)
+    }
+    let (lim_x, lim_y) = preview_pan_limits(img_w, img_h, stage_w, stage_h, zoom_pct)
+    (clamp_f32(pan_x, -lim_x, lim_x), clamp_f32(pan_y, -lim_y, lim_y))
+}
+
+// Fit image proportionally inside preview stage max bounds (PREVIEW-011):
+// max_w = min(1120, win_w - 88), max_h = win_h - 108.
+pub fn preview_fit_size(
+    natural_w: f32,
+    natural_h: f32,
+    win_w: f32,
+    win_h: f32,
+) -> ScreenSize {
+    let max_w = std.num.max(1.0f32, std.num.min(1120.0f32, win_w - 88.0))
+    let max_h = std.num.max(1.0f32, win_h - 108.0)
+    if natural_w <= 0.0 || natural_h <= 0.0 {
+        return ScreenSize { w: std.num.min(240.0f32, max_w), h: std.num.min(180.0f32, max_h) }
+    }
+    let scale = std.num.min(1.0f32, std.num.min(max_w / natural_w, max_h / natural_h))
+    ScreenSize { w: natural_w * scale, h: natural_h * scale }
+}
+
+// ============================================================================
+// 7. Copy suppression & Toast timing (COPY-005, VISUAL-006)
+// ============================================================================
+
+pub fn is_copy_suppressed(
+    now_ms: i64,
+    last_sort_end_ms: i64,
+    last_resize_end_ms: i64,
+) -> bool {
+    let sort_suppressed = last_sort_end_ms > 0i64
+        && (now_ms - last_sort_end_ms) >= 0i64
+        && (now_ms - last_sort_end_ms) < COPY_SUPPRESS_SORT_MS.to_i64()
+    let resize_suppressed = last_resize_end_ms > 0i64
+        && (now_ms - last_resize_end_ms) >= 0i64
+        && (now_ms - last_resize_end_ms) < COPY_SUPPRESS_RESIZE_MS.to_i64()
+    sort_suppressed || resize_suppressed
+}
+
+pub fn is_toast_active(toast: ToastState, now_ms: i64) -> bool {
+    let elapsed = now_ms - toast.shown_at_ms
+    elapsed >= 0i64 && elapsed < TOAST_DURATION_MS.to_i64()
+}
+
+// ============================================================================
+// 8. Export filename & Local 17:00 update schedule (EXPORT-001, UPDATE-002)
+// ============================================================================
+
+pub fn push_2digit(mut out: str, n: i64) {
+    let v = if n < 0i64 { 0i64 } else { n }
+    if v < 10i64 { out.push("0") }
+    std.text.push_i64(mut out, v)
+}
+
+pub fn push_4digit(mut out: str, n: i64) {
+    let v = if n < 0i64 { 0i64 } else { n }
+    if v < 10i64 { out.push("000") }
+    else if v < 100i64 { out.push("00") }
+    else if v < 1000i64 { out.push("0") }
+    std.text.push_i64(mut out, v)
+}
+
+// Formats `q-note_yyyyMMddHHmm.json` in the given timezone (EXPORT-001).
+pub fn format_export_filename(unix_ms: i64, tz: time.TimeZone) -> str {
+    let ts = std.time.Timestamp { ns: unix_ms * 1_000_000i64 }
+    let dt = tz.date_time_at(ts)
+    let out = "q-note_"
+    push_4digit(mut out, dt.date.year.to_i64())
+    push_2digit(mut out, dt.date.month.to_i64())
+    push_2digit(mut out, dt.date.day.to_i64())
+    push_2digit(mut out, dt.time.hour.to_i64())
+    push_2digit(mut out, dt.time.minute.to_i64())
+    out.push(".json")
+    out
+}
+
+pub fn format_iso8601_utc(unix_ms: i64) -> str {
+    let secs = unix_ms / 1000i64
+    let rem_ms = unix_ms - secs * 1000i64
+    if rem_ms < 0i64 {
+        secs -= 1i64
+        rem_ms += 1000i64
+    }
+    let dt = time.TimeZone.utc().date_time_at(std.time.Timestamp { ns: secs * 1_000_000_000i64 })
+    let out = ""
+    push_4digit(mut out, dt.date.year.to_i64())
+    out.push("-")
+    push_2digit(mut out, dt.date.month.to_i64())
+    out.push("-")
+    push_2digit(mut out, dt.date.day.to_i64())
+    out.push("T")
+    push_2digit(mut out, dt.time.hour.to_i64())
+    out.push(":")
+    push_2digit(mut out, dt.time.minute.to_i64())
+    out.push(":")
+    push_2digit(mut out, dt.time.second.to_i64())
+    out.push(".")
+    if rem_ms < 10i64 { out.push("00") }
+    else if rem_ms < 100i64 { out.push("0") }
+    std.text.push_i64(mut out, rem_ms)
+    out.push("Z")
+    out
+}
+
+// Computes the next local 17:00:00 unix timestamp in milliseconds (UPDATE-002):
+// Before 17:00:00 -> today 17:00:00; at or after 17:00:00 -> tomorrow 17:00:00.
+pub fn next_daily_1700_ms(now_ms: i64, tz: time.TimeZone) -> i64 {
+    let dt = tz.date_time_at(std.time.Timestamp { ns: now_ms * 1_000_000i64 })
+    let days = std.time.days_from_civil(dt.date)
+    let hour = dt.time.hour.to_i64()
+    let target_days = if hour >= 17i64 { days + 1i64 } else { days }
+    let target_local_secs = target_days * 86400i64 + 17i64 * 3600i64
+    let utc_secs = resolve_local_to_utc_secs(tz, target_local_secs)
+    utc_secs * 1000i64
+}
+
+priv fn resolve_local_to_utc_secs(tz: time.TimeZone, local_secs: i64) -> i64 {
+    match tz.resolve_local(local_secs) {
+        .Unique(zi) => local_secs - zi.offset_secs.to_i64()
+        .Ambiguous { earlier, .. } => local_secs - earlier.offset_secs.to_i64()
+        .Gap { after, gap_secs, .. } => (local_secs + gap_secs) - after.offset_secs.to_i64()
+    }
+}

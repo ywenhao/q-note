@@ -1,156 +1,73 @@
 <p align="center">
-  <img src="./app-icon.png" alt="Q Note icon" width="120" height="120" />
+  <img src="./assets/icon.png" alt="Q Note icon" width="120" height="120" />
 </p>
 
-<h1 align="center">Q Note</h1>
+<h1 align="center">Q Note (Pure Blood)</h1>
 
 <p align="center">
-  A compact desktop note board for snippets, images, links, and local paths you reuse often.
+  A compact native desktop note board for snippets, images, links, and local paths — reimplemented 100% in pure <a href="https://github.com/anomalyco/blood">Blood 0.0.30</a>.
 </p>
 
 <p align="center">
   <a href="./README.zh-CN.md">中文说明</a>
 </p>
 
-## Screenshots
-
-| Main board                                                                      | Editor window                                                                        |
-| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| <img src="./docs/images/q-note-main.png" alt="Q Note main board" width="288" /> | <img src="./docs/images/q-note-editor.png" alt="Q Note editor window" width="360" /> |
-
 ## Overview
 
-Q Note is a small Tauri desktop app for keeping short notes close to your cursor. It is built for quick capture and repeated copy workflows: save text snippets, screenshots, image URLs, local file paths, and small reference notes; pin the important ones; drag cards into the order you want; mark cards with color; and collapse the whole app into a tiny floating Q icon when you need the screen space.
+This `blood` branch reimplements Q Note **100% in pure Blood 0.0.30** with zero JavaScript, TypeScript, WebView, Rust, C, C++, Python, or shell code in the repository. Every layer — multi-window GPU UI (`ui`, `ui.app`, `ui.desktop`), SQLite 3 persistence (`bsqlite`), HTTP/TLS updater (`http`, `tls`), PNG/JPEG/GIF/WebP/BMP/SVG decoding (`image`, `svg`), vector icons, icon generator, portable packager, Windows cross-builder, and automated tests — is written in `.blood`.
 
-The interface stays intentionally compact. The main board is a narrow yellow panel with a short toolbar, card list, tray integration, always-on-top mode, and a floating icon mode that can snap to desktop edges while staying partly visible. Editing happens in a separate window so the main panel does not resize or jump.
-
-## Product specification and migration tests
-
-For AI contributors and stack migrations, read these in order:
-
-1. [AGENTS.md](./AGENTS.md): repository rules and current commands.
-2. [docs/FEATURES.md](./docs/FEATURES.md), in full: the framework-independent product rules.
-3. [docs/TEST_CASES.md](./docs/TEST_CASES.md), in full: stable test IDs, fixtures, steps, exact assertions, failure/cancellation/restart cases, native-window/DPI coverage, and the result template.
-4. [Windows regression history](./docs/WINDOWS_REGRESSIONS.md): observed failures, verified fixes, and first-display/tray checks to preserve in future implementations.
-5. [Reference screenshots](./docs/images/): visual context; explicit specification values take precedence over older images.
-
-Generate tests for the chosen stack from those cases and map every applicable ID/parameter to test code and actual evidence. Keep product behavior and data compatibility; update this README and AGENTS when commands or the stack change. The test catalog is a requirement baseline, not a passing test report. Existing implementation defects must be recorded, not copied into weaker assertions.
+It preserves full product parity and database compatibility (`~/.q-note/q-note.db`, including active-WAL legacy migration and v1/v2/v3 schema upgrades) defined in [docs/FEATURES.md](./docs/FEATURES.md), [docs/TEST_CASES.md](./docs/TEST_CASES.md), and [docs/WINDOWS_REGRESSIONS.md](./docs/WINDOWS_REGRESSIONS.md).
 
 ## Quick Start
 
 ```bash
-pnpm install
-pnpm tauri dev
+blood pkg fetch
+blood check --frozen
+blood test --frozen
+blood run --frozen
 ```
 
 ## Commands
 
-| Command                                                     | Purpose                                   |
-| ----------------------------------------------------------- | ----------------------------------------- |
-| `pnpm dev`                                                  | Start the Vite dev server                 |
-| `pnpm tauri dev`                                            | Start the Tauri desktop app               |
-| `pnpm typecheck`                                            | Run TypeScript build checks               |
-| `pnpm test`                                                 | Run the Node test suite                   |
-| `cargo test --manifest-path src-tauri/legacy-db/Cargo.toml` | Run Rust library tests                    |
-| `pnpm check`                                                | Run Vite+ checks                          |
-| `pnpm check:fix`                                            | Fix Vite+ check issues                    |
-| `pnpm format`                                               | Format with Vite+                         |
-| `pnpm format:check`                                         | Check formatting                          |
-| `pnpm build`                                                | Build the frontend                        |
-| `pnpm release:patch`                                        | Bump patch version, commit, tag, and push |
-| `pnpm release:minor`                                        | Bump minor version, commit, tag, and push |
-| `pnpm release:major`                                        | Bump major version, commit, tag, and push |
+| Command | Purpose |
+| --- | --- |
+| `blood pkg fetch` | Fetch all 23 locked Blood 0.0.30 dependencies |
+| `blood check --frozen` | Typecheck & ownership check |
+| `blood lint --frozen` | Run soundness & style lints |
+| `blood test --frozen` | Run full pure-Blood test suite (26 suites + property tests) |
+| `blood test --frozen --release` | Run full test suite in release mode |
+| `blood test --frozen --guard` | Run full test suite with memory-guard checks |
+| `blood build --frozen --release --opt z --lto full -o build/q-note` | Build optimized native release binary |
+| `build/q-note --screenshot out.png --view main --lang zh --demo` | Render headless GPU screenshot (`main`/`editor`/`settings`/`preview`/`dock`) |
+| `blood run scripts/icon.blood -- assets` | Regenerate `icon.png`, `icon.ico`, `AppIcon.icns` in pure Blood |
+| `blood run scripts/portable.blood` | Package native portable `.tar.xz` (Linux) / `.zip` (macOS & Windows) |
+| `blood run scripts/windows_cross.blood` | Cross-compile `build/q-note.exe` (x86_64 Windows) from Linux |
+| `blood run tests/roundtrip.blood -- <binary>` | Smoke-test packaged binary CLI & headless rendering |
 
-## Release
+## Release Channel
 
-Maintainers can cut a release with one command:
+Releases for this branch use the dedicated `blood-v*` tag namespace (e.g. `blood-v0.3.0`) published with `--latest=false` so the `main` branch's Tauri `releases/latest/download/latest.json` endpoint remains untouched.
 
-```bash
-pnpm release:patch   # 0.2.5 -> 0.2.6
-pnpm release:minor   # 0.2.5 -> 0.3.0
-pnpm release:major   # 0.2.5 -> 1.0.0
-```
-
-Each release command:
-
-1. Bumps the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
-2. Runs `scripts/sync-cargo-lock.mjs` to refresh the `q-note` entry in `src-tauri/Cargo.lock`.
-3. Creates a `release: vX.Y.Z` commit and `vX.Y.Z` tag, then pushes both to `origin`.
-
-The release script uses `bumpp` with `--all` so `Cargo.lock` is included in the same release commit. Do not remove `--all`; without it, only the version files are committed.
-
-Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which builds Windows, macOS, and Linux artifacts, publishes a GitHub Release, and uploads `latest.json` for the in-app updater.
-
-## Features
-
-| Feature            | Details                                                                                                                        |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| Compact note board | Keep frequently used snippets in a narrow, always-available desktop panel                                                      |
-| Quick copy         | Click a card to copy its text; attachment-only notes copy attachment values                                                    |
-| Card management    | Create, edit, delete, pin, recolor, resize, and drag-sort note cards                                                           |
-| Drag sorting       | Reorder cards with a drag overlay; crossing the pinned boundary automatically pins or unpins the card                          |
-| Separate editor    | Create and edit notes in an independent editor window without changing the main panel size                                     |
-| Images and files   | Add images, drop files/images, paste screenshots, use web image URLs, local paths, and base64 fallback data                    |
-| Image preview      | Click editor thumbnails to view a larger image                                                                                 |
-| Floating Q icon    | Collapse to a 30px Q icon, drag it, snap it to screen edges, show half at the edge, and reveal it on hover                     |
-| Dual-monitor edges | Edge snapping avoids unstable cross-screen offsets by clipping the Q icon inside the current screen                            |
-| Topmost window     | Toggle always-on-top from the toolbar, right-click menu, or tray menu                                                          |
-| Tray icon          | Keep a resident Q icon in the system tray; click it to show the app                                                            |
-| Language switch    | Toggle Chinese and English from the toolbar; the choice is saved locally                                                       |
-| Launch at login    | Enable or disable startup launch from Settings; it is off by default                                                           |
-| Persistence        | Notes, attachments, colors, card order, card heights, window size, topmost state, language, and dock state are saved in SQLite |
-| Import/export      | Export and import notes plus local settings as JSON                                                                            |
+Pushing a `blood-v*` tag runs [`.github/workflows/release.yml`](./.github/workflows/release.yml), building Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) portable archives along with `SHA256SUMS` and `blood-latest.json`.
 
 ## Stack
 
-| Area          | Tooling                                                        |
-| ------------- | -------------------------------------------------------------- |
-| Desktop shell | Tauri 2                                                        |
-| Frontend      | Vue 3.6 Vapor + TypeScript + `<script setup>`                  |
-| Build         | Vite 8 + Vite+                                                 |
-| Styling       | Tailwind CSS 4 + CSS                                           |
-| Drag sorting  | vue-draggable-plus + SortableJS                                |
-| Storage       | SQLite + `@tauri-apps/plugin-sql` + Drizzle proxy              |
-| Files         | `@tauri-apps/plugin-dialog` + `@tauri-apps/plugin-fs`          |
-| Icons         | Lucide icon data rendered by a native Vapor component + Q icon |
+| Area | Pure-Blood Implementation |
+| --- | --- |
+| Language & Runtime | Blood 0.0.30 |
+| Multi-window Native UI | `ui`, `ui.app`, `ui.desktop`, `ui.doc`, `ui.authority`, `motion` |
+| Persistence | `bsqlite` (SQLite 3 compatible `~/.q-note/q-note.db`, WAL + ACID transactions) |
+| Networking & Updater | `http`, `tls.Unaudited` (`blood-v*` channel, SHA-256 + size verified) |
+| Images & Vector Icons | `image`, `svg`, zero-allocation `@budget(max_heap_allocs: 0)` canvas icons |
+| Time & Scheduling | `time` (TZif local time for export naming & daily 17:00 update schedule) |
+| Testing | Built-in `blood test`, `verify` property tests, fault-injected SQLite & headless UI tests |
 
-Every Vue SFC is explicitly compiled in Vapor mode. Application state lives in Vue composables built with `ref`, `computed`, `watch`, and Vue lifecycle hooks; the project does not ship a React runtime or a VDOM compatibility layer. See [Vue Vapor architecture](./docs/vue-vapor-migration.md) for implementation details.
+## Product Specification
 
-## Packaging
+For full product rules, acceptance tests, and regression baselines, read in order:
 
-Release builds are generated by GitHub Actions. See [Release](#release) for the maintainer workflow.
-
-Windows NSIS/MSI, macOS DMG, and Linux AppImage/DEB/RPM artifacts are published to GitHub Releases. The Windows NSIS installer uses `src-tauri/icons/icon.ico` for both installer and uninstaller icons.
-
-## macOS App Trust
-
-Q Note is not currently signed or notarized with an Apple Developer ID certificate. macOS may show a warning such as "Q Note is damaged and can't be opened" after installation. If you downloaded Q Note from the official GitHub Release and trust the app, you can allow it manually:
-
-1. Open **System Settings**.
-2. Go to **Privacy & Security**.
-3. Scroll to the Security section and choose **Open Anyway** for Q Note if the prompt appears.
-4. Alternatively, right-click **Q Note.app** and choose **Open**, then confirm the warning dialog.
-
-If macOS still blocks the app, remove the download quarantine flag in Terminal:
-
-```bash
-sudo xattr -rd com.apple.quarantine "/Applications/Q Note.app"
-open "/Applications/Q Note.app"
-```
-
-Only run the command for an app package you downloaded from a trusted release page.
-
-## Data Location
-
-Q Note stores its SQLite database in the user home folder:
-
-| Platform    | Path                                    |
-| ----------- | --------------------------------------- |
-| Windows     | `C:\Users\<username>\.q-note\q-note.db` |
-| macOS/Linux | `~/.q-note/q-note.db`                   |
-
-If a database is present in `%APPDATA%\com.qnote.app\q-note.db`, Q Note copies it to the new location on first launch.
-
-## License
-
-[MIT](./LICENSE)
+1. [AGENTS.md](./AGENTS.md)
+2. [docs/FEATURES.md](./docs/FEATURES.md)
+3. [docs/TEST_CASES.md](./docs/TEST_CASES.md)
+4. [docs/WINDOWS_REGRESSIONS.md](./docs/WINDOWS_REGRESSIONS.md)
+5. [docs/NOTICE.md](./docs/NOTICE.md)
