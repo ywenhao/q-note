@@ -147,38 +147,23 @@ pub fn parse_github_releases_array(raw: str, platform_key: str) -> Vec<ReleaseIn
     out
 }
 
-priv fn build_get_request(url: str, accept: str, timeout_ms: u64, max_bytes: u64) -> http.ClientRequest {
-    let r1 = http.ClientRequest.get(url).with_header("User-Agent", "Q-Note/$APP_VERSION")
-        ?? http.ClientRequest.get(url)
-    let r2 = if accept.is_empty() {
-        r1
-    } else {
-        r1.with_header("Accept", accept) ?? http.ClientRequest.get(url)
-    }
-    r2.with_timeout(http.ClientTimeout { total_ms: timeout_ms })
-        .with_max_response_bytes(max_bytes)
-}
-
 priv fn is_cancelled(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
     flag.with { a => a.load(.Acquire) != 0u64 }
 }
 
 pub layer UpdateTransport.Live: UpdateTransport
-    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, WinOsSys } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, WinOsSys, WinHttpSys } {
     fn fetch_releases() -> Vec<ReleaseInfo> fails { UpdateError } {
-        let req = build_get_request(
+        let raw = native_http_get(
             github_releases_api_url(),
             "application/vnd.github+json",
             15_000u64,
             4_194_304u64,
-        )
-        let resp = http.Client.execute(req) catch {
+        ) catch {
+            HttpNativeError.StatusError { code } => fail UpdateError.CheckFailed { message: "HTTP $code" }
             e => fail UpdateError.CheckFailed { message: "$e" }
         }
-        if resp.status < 200u16 || resp.status >= 300u16 {
-            fail UpdateError.CheckFailed { message: "HTTP ${resp.status}" }
-        }
-        let body = std.text.from_utf8(resp.body) catch {
+        let body = std.text.from_utf8(raw) catch {
             std.Malformed { .. } => fail UpdateError.CheckFailed { message: "Invalid UTF-8 in release list" }
         }
         parse_github_releases_array(body, current_platform_key())
@@ -192,30 +177,19 @@ pub layer UpdateTransport.Live: UpdateTransport
         if is_cancelled(cancel_flag) {
             fail UpdateError.Cancelled
         }
-        on_progress(.Started { content_length: if asset.size > 0u64 { .Some(asset.size) } else { .None } })
-        let req = build_get_request(asset.url, "", 120_000u64, 268_435_456u64)
-        let resp = http.Client.execute(req) catch {
+        let known_sz: Option<u64> = if asset.size > 0u64 { .Some(asset.size) } else { .None }
+        native_http_download(
+            asset.url,
+            120_000u64,
+            268_435_456u64,
+            known_sz,
+            cancel_flag,
+            on_progress,
+        ) catch {
+            HttpNativeError.Cancelled => fail UpdateError.Cancelled
+            HttpNativeError.StatusError { code } => fail UpdateError.DownloadFailed { message: "HTTP $code" }
             e => fail UpdateError.DownloadFailed { message: "$e" }
         }
-        if is_cancelled(cancel_flag) {
-            fail UpdateError.Cancelled
-        }
-        if resp.status < 200u16 || resp.status >= 300u16 {
-            fail UpdateError.DownloadFailed { message: "HTTP ${resp.status}" }
-        }
-        let total_len = resp.body.len()
-        let chunk_sz = 65536u64
-        let off = 0u64
-        while off < total_len {
-            if is_cancelled(cancel_flag) {
-                fail UpdateError.Cancelled
-            }
-            let take = std.num.min(chunk_sz, total_len - off)
-            on_progress(.Chunk { delta: take.to_i64() })
-            off += take
-        }
-        on_progress(.Finished)
-        move resp.body
     }
 
     fn install_package(asset: UpdateAsset, bytes: [u8], bundle: BundleType) fails { UpdateError } {

@@ -68,20 +68,20 @@ priv fn build_cjk_font_set() -> ui.app.FontSet {
 priv fn http_image_worker(
     req_ch: std.sync.Channel<str>,
     res_ch: std.sync.Channel<HttpImageResult>,
-) needs { http.Client } {
+) needs { std.sys.Process, WinHttpSys } {
     loop {
         let url = req_ch.recv() catch { std.sync.ChannelClosed => return }
         let decoded: Option<DecodedImage> = {
-            let req = build_get_request(url, "image/*,*/*;q=0.8", 12_000u64, 16_777_216u64)
-            let resp_opt: Option<http.ClientResponse> = try http.Client.execute(req)
-            match move resp_opt {
-                .Some(resp) => {
-                    if resp.status < 200u16 || resp.status >= 300u16 {
-                        Option<DecodedImage>.None
-                    } else {
-                        let dec_opt: Option<DecodedImage> = try decode_image_bytes(resp.body)
-                        move dec_opt
-                    }
+            let body_opt: Option<Vec<u8>> = try native_http_get(
+                url,
+                "image/*,*/*;q=0.8",
+                12_000u64,
+                16_777_216u64,
+            )
+            match move body_opt {
+                .Some(body) => {
+                    let dec_opt: Option<DecodedImage> = try decode_image_bytes(body.view_of())
+                    move dec_opt
                 }
                 .None => Option<DecodedImage>.None
             }
@@ -545,14 +545,15 @@ pub fn run_desktop_app(
         std.sys.Clock,
         std.sys.Fs,
         std.sys.Env,
+        std.sys.Process,
         std.tasks.Tasks,
-        http.Client,
         ui.WindowHost,
         AutoStartHost,
         DesktopOps,
         TrayHost,
         UpdateTransport,
         WinOsSys,
+        WinHttpSys,
     } {
     let now_ms = now_epoch_ms()
     let default_wa = ScreenRect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 }
@@ -641,7 +642,7 @@ priv fn populate_demo_state(mut s: AppState, lang: Language, view_kind: str) {
     let is_zh = lang == .Zh
     let n1 = Note {
         id: "demo-1",
-        content: if is_zh { "上线前检查清单：确认 blood-v0.3.0 发布包与 SHA256SUMS 一致" } else { "Release checklist: verify blood-v0.3.0 bundles and SHA256SUMS" },
+        content: if is_zh { "上线前检查清单：确认 blood-v$APP_VERSION 发布包与 SHA256SUMS 一致" } else { "Release checklist: verify blood-v$APP_VERSION bundles and SHA256SUMS" },
         color: "#fff9db",
         pinned: true,
         sort_order: 0i64,

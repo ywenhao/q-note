@@ -1,0 +1,616 @@
+namespace q_note
+
+// ============================================================================
+// Native OS HTTP Client (Zero bundled HTTP/TLS stack)
+// - Windows: built-in `winhttp.dll` via FFI (system proxy, system CA, streaming)
+// - macOS / Linux: streaming `curl` (with `wget` fallback on Linux) via spawn_io
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum HttpNativeError {
+    InvalidUrl { message: str }
+    Cancelled
+    StatusError { code: u32 }
+    TooLarge
+    Transport { message: str }
+}
+
+pub struct ParsedHttpUrl {
+    pub is_https: bool
+    pub host: str
+    pub port: u16
+    pub path_and_query: str
+}
+
+// Strict RFC-safe HTTP/HTTPS URL parser rejecting control characters and non-HTTP schemes.
+pub fn parse_http_url(raw: str) -> ParsedHttpUrl fails { HttpNativeError } {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    if bytes.len == 0u64 {
+        fail HttpNativeError.InvalidUrl { message: "empty url" }
+    }
+    for b in bytes {
+        if b < 32u8 || b == 127u8 {
+            fail HttpNativeError.InvalidUrl { message: "control character in url" }
+        }
+    }
+
+    let is_https = false
+    let rest_start = 0u64
+    if starts_with_ignore_ascii_case(trimmed, "https://") {
+        is_https = true
+        rest_start = 8u64
+    } else if starts_with_ignore_ascii_case(trimmed, "http://") {
+        is_https = false
+        rest_start = 7u64
+    } else {
+        fail HttpNativeError.InvalidUrl { message: "unsupported url scheme" }
+    }
+
+    // Strip #fragment before parsing authority and path.
+    let end_idx = bytes.len
+    for i in rest_start..bytes.len {
+        if bytes[i] == 35u8 {
+            end_idx = i
+            break
+        }
+    }
+
+    let path_start = end_idx
+    for i in rest_start..end_idx {
+        let ch = bytes[i]
+        if ch == 47u8 || ch == 63u8 {
+            path_start = i
+            break
+        }
+    }
+
+    let authority = trimmed[rest_start..path_start].clone()
+    if authority.is_empty() {
+        fail HttpNativeError.InvalidUrl { message: "missing host" }
+    }
+
+    let path_and_query = if path_start >= end_idx {
+        "/"
+    } else if bytes[path_start] == 63u8 {
+        "/${trimmed[path_start..end_idx]}"
+    } else {
+        trimmed[path_start..end_idx].clone()
+    }
+
+    let default_port = if is_https { 443u16 } else { 80u16 }
+    let ab: [u8] = authority
+    let host = ""
+    let port = default_port
+
+    if ab[0u64] == 91u8 {
+        // IPv6 literal: [::1] or [::1]:8080
+        let close_br = 0u64
+        let found = for i in 1u64..ab.len {
+            if ab[i] == 93u8 {
+                close_br = i
+                break true
+            }
+        } else {
+            false
+        }
+        if !found || close_br <= 1u64 {
+            fail HttpNativeError.InvalidUrl { message: "invalid IPv6 host" }
+        }
+        host = authority[1u64..close_br].clone()
+        if close_br + 1u64 < ab.len {
+            if ab[close_br + 1u64] != 58u8 {
+                fail HttpNativeError.InvalidUrl { message: "invalid authority after IPv6" }
+            }
+            let port_s = authority[(close_br + 2u64)..ab.len].clone()
+            let p_u64 = std.num.parse_u64(port_s) catch {
+                _ => fail HttpNativeError.InvalidUrl { message: "invalid port" }
+            }
+            if p_u64 == 0u64 || p_u64 > 65535u64 {
+                fail HttpNativeError.InvalidUrl { message: "port out of range" }
+            }
+            port = p_u64.to_u16()
+        }
+    } else {
+        let colon_idx = ab.len
+        for i in 0u64..ab.len {
+            if ab[i] == 58u8 {
+                colon_idx = i
+                break
+            }
+        }
+        if colon_idx < ab.len {
+            host = authority[0u64..colon_idx].clone()
+            let port_s = authority[(colon_idx + 1u64)..ab.len].clone()
+            let p_u64 = std.num.parse_u64(port_s) catch {
+                _ => fail HttpNativeError.InvalidUrl { message: "invalid port" }
+            }
+            if p_u64 == 0u64 || p_u64 > 65535u64 {
+                fail HttpNativeError.InvalidUrl { message: "port out of range" }
+            }
+            port = p_u64.to_u16()
+        } else {
+            host = move authority
+        }
+    }
+
+    if host.is_empty() {
+        fail HttpNativeError.InvalidUrl { message: "empty host" }
+    }
+
+    ParsedHttpUrl {
+        is_https,
+        host: move host,
+        port,
+        path_and_query: move path_and_query,
+    }
+}
+
+// ============================================================================
+// Windows WinHTTP FFI (`winhttp.dll`, built into Windows Vista+)
+// ============================================================================
+
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0u32
+const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4u32
+const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000u32
+const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000u32
+const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000u32
+const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5u32
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19u32
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000u32
+const WINHTTP_QUERY_FLAG_NUMBER64: u32 = 0x0800_0000u32
+
+@target(os: "windows")
+pub shareable extern service WinHttpSys {
+    fn open(
+        @ptr agent: [u16],
+        access_type: u32,
+        proxy: u64,
+        proxy_bypass: u64,
+        flags: u32,
+    ) -> u64 = "WinHttpOpen"
+    fn set_timeouts(
+        session: u64,
+        resolve_ms: i32,
+        connect_ms: i32,
+        send_ms: i32,
+        recv_ms: i32,
+    ) -> i32 = "WinHttpSetTimeouts"
+    fn connect(
+        session: u64,
+        @ptr server: [u16],
+        port: u16,
+        reserved: u32,
+    ) -> u64 = "WinHttpConnect"
+    fn open_request(
+        conn: u64,
+        @ptr verb: [u16],
+        @ptr object_name: [u16],
+        version: u64,
+        referrer: u64,
+        accept_types: u64,
+        flags: u32,
+    ) -> u64 = "WinHttpOpenRequest"
+    fn add_request_headers(
+        req: u64,
+        @ptr headers: [u16],
+        headers_len: u32,
+        modifiers: u32,
+    ) -> i32 = "WinHttpAddRequestHeaders"
+    fn send_request(
+        req: u64,
+        headers: u64,
+        headers_len: u32,
+        optional: u64,
+        optional_len: u32,
+        total_len: u32,
+        context: u64,
+    ) -> i32 = "WinHttpSendRequest"
+    fn receive_response(req: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query_headers_u32(
+        req: u64,
+        info_level: u32,
+        name: u64,
+        @ptr mut buf: [u32],
+        @ptr mut buf_len: [u32],
+        index: u64,
+    ) -> i32 = "WinHttpQueryHeaders"
+    fn query_headers_u64(
+        req: u64,
+        info_level: u32,
+        name: u64,
+        @ptr mut buf: [u64],
+        @ptr mut buf_len: [u32],
+        index: u64,
+    ) -> i32 = "WinHttpQueryHeaders"
+    fn read_data(
+        req: u64,
+        @ptr mut buf: [u8],
+        to_read: u32,
+        @ptr mut read_out: [u32],
+    ) -> i32 = "WinHttpReadData"
+    fn close_handle(h: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+priv fn winhttp_fetch(
+    parsed: ParsedHttpUrl,
+    accept: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+    check_cancel: || -> bool,
+    fallback_total: Option<u64>,
+    on_progress: |DownloadProgressEvent| -> (),
+) -> Vec<u8> needs { WinHttpSys } fails { HttpNativeError } {
+    if check_cancel() {
+        fail HttpNativeError.Cancelled
+    }
+
+    let agent_w = utf8_to_utf16_nul("Q-Note/$APP_VERSION")
+    let h_session = WinHttpSys.open(
+        agent_w.view_of(),
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        0u64,
+        0u64,
+        0u32,
+    )
+    if h_session == 0u64 {
+        h_session = WinHttpSys.open(
+            agent_w.view_of(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            0u64,
+            0u64,
+            0u32,
+        )
+    }
+    if h_session == 0u64 {
+        fail HttpNativeError.Transport { message: "WinHttpOpen failed" }
+    }
+    defer { let _ = WinHttpSys.close_handle(h_session) }
+
+    let t_ms = std.num.clamp(timeout_ms, 1_000u64, 300_000u64).to_i32()
+    let conn_ms = std.num.min(t_ms, 15_000i32)
+    let _ = WinHttpSys.set_timeouts(h_session, conn_ms, conn_ms, conn_ms, t_ms)
+
+    let host_w = utf8_to_utf16_nul(parsed.host)
+    let h_conn = WinHttpSys.connect(h_session, host_w.view_of(), parsed.port, 0u32)
+    if h_conn == 0u64 {
+        fail HttpNativeError.Transport { message: "WinHttpConnect failed" }
+    }
+    defer { let _ = WinHttpSys.close_handle(h_conn) }
+
+    let verb_w = utf8_to_utf16_nul("GET")
+    let path_w = utf8_to_utf16_nul(parsed.path_and_query)
+    let req_flags = if parsed.is_https { WINHTTP_FLAG_SECURE } else { 0u32 }
+    let h_req = WinHttpSys.open_request(
+        h_conn,
+        verb_w.view_of(),
+        path_w.view_of(),
+        0u64,
+        0u64,
+        0u64,
+        req_flags,
+    )
+    if h_req == 0u64 {
+        fail HttpNativeError.Transport { message: "WinHttpOpenRequest failed" }
+    }
+    defer { let _ = WinHttpSys.close_handle(h_req) }
+
+    if !accept.is_empty() {
+        let hdr_w = utf8_to_utf16_nul("Accept: $accept\r\n")
+        let _ = WinHttpSys.add_request_headers(
+            h_req,
+            hdr_w.view_of(),
+            0xFFFF_FFFFu32,
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+        )
+    }
+
+    if check_cancel() {
+        fail HttpNativeError.Cancelled
+    }
+    if WinHttpSys.send_request(h_req, 0u64, 0u32, 0u64, 0u32, 0u32, 0u64) == 0i32 {
+        fail HttpNativeError.Transport { message: "WinHttpSendRequest failed" }
+    }
+    if check_cancel() {
+        fail HttpNativeError.Cancelled
+    }
+    if WinHttpSys.receive_response(h_req, 0u64) == 0i32 {
+        fail HttpNativeError.Transport { message: "WinHttpReceiveResponse failed" }
+    }
+
+    let status_buf: Vec<u32> = [0u32]
+    let status_len: Vec<u32> = [4u32]
+    if WinHttpSys.query_headers_u32(
+        h_req,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        0u64,
+        mut status_buf.items.slice_mut(0u64, 1u64),
+        mut status_len.items.slice_mut(0u64, 1u64),
+        0u64,
+    ) == 0i32 {
+        fail HttpNativeError.Transport { message: "Failed to read HTTP status code" }
+    }
+    let status = status_buf[0u64]
+    if status < 200u32 || status >= 300u32 {
+        fail HttpNativeError.StatusError { code: status }
+    }
+
+    let cl_buf: Vec<u64> = [0u64]
+    let cl_len: Vec<u32> = [8u32]
+    let content_len: Option<u64> = if WinHttpSys.query_headers_u64(
+        h_req,
+        WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+        0u64,
+        mut cl_buf.items.slice_mut(0u64, 1u64),
+        mut cl_len.items.slice_mut(0u64, 1u64),
+        0u64,
+    ) != 0i32 && cl_buf[0u64] > 0u64 {
+        .Some(cl_buf[0u64])
+    } else {
+        fallback_total
+    }
+
+    on_progress(.Started { content_length: content_len })
+
+    let out = Vec.new<u8>()
+    let chunk_cap = 65536u64
+    let chunk = Vec.filled<u8>(chunk_cap, 0u8)
+    let read_out: Vec<u32> = [0u32]
+
+    loop {
+        if check_cancel() {
+            fail HttpNativeError.Cancelled
+        }
+        read_out[0u64] = 0u32
+        let ok = WinHttpSys.read_data(
+            h_req,
+            mut chunk.items.slice_mut(0u64, chunk_cap),
+            chunk_cap.to_u32(),
+            mut read_out.items.slice_mut(0u64, 1u64),
+        )
+        if ok == 0i32 {
+            fail HttpNativeError.Transport { message: "WinHttpReadData failed" }
+        }
+        let n = read_out[0u64].to_u64()
+        if n == 0u64 {
+            break
+        }
+        if out.len() + n > max_bytes {
+            fail HttpNativeError.TooLarge
+        }
+        out.push_bytes(chunk.view_of()[0u64..n])
+        on_progress(.Chunk { delta: n.to_i64() })
+    }
+
+    on_progress(.Finished)
+    out
+}
+
+// ============================================================================
+// POSIX Streaming HTTP via system `curl` (with `wget` fallback)
+// ============================================================================
+
+priv fn spawn_http_helper(
+    url: str,
+    accept: str,
+    timeout_ms: u64,
+) -> std.sys.IoChild needs { std.sys.Process } fails { HttpNativeError } {
+    let timeout_sec = std.num.max(1u64, (timeout_ms + 999u64) / 1000u64)
+    let conn_sec = std.num.min(timeout_sec, 15u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let curl_cmd = std.sys.command("curl")
+    let curl_args: Vec<str> = [
+        "-fsSL",
+        "--connect-timeout",
+        "$conn_sec",
+        "--max-time",
+        "$timeout_sec",
+        "-A",
+        "Q-Note/$APP_VERSION",
+    ]
+    if !accept.is_empty() {
+        curl_args.push("-H")
+        curl_args.push("Accept: $accept")
+    }
+    curl_args.push("--")
+    curl_args.push(url.clone())
+    curl_cmd.args = move curl_args
+
+    match (try std.sys.spawn_io(curl_cmd, opts)) {
+        .Ok(child) => return child
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                fail HttpNativeError.Transport { message: "curl spawn failed: ${err.kind.message()}" }
+            }
+        }
+    }
+
+    // Fallback to wget on minimal Linux environments without curl.
+    let wget_cmd = std.sys.command("wget")
+    let wget_args: Vec<str> = [
+        "-q",
+        "-O",
+        "-",
+        "-T",
+        "$timeout_sec",
+        "-U",
+        "Q-Note/$APP_VERSION",
+    ]
+    if !accept.is_empty() {
+        wget_args.push("--header=Accept: $accept")
+    }
+    wget_args.push("--")
+    wget_args.push(url.clone())
+    wget_cmd.args = move wget_args
+
+    std.sys.spawn_io(wget_cmd, opts) catch {
+        e => fail HttpNativeError.Transport { message: "HTTP helper unavailable (curl/wget): ${e.kind.message()}" }
+    }
+}
+
+priv fn posix_http_fetch(
+    url: str,
+    accept: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+    check_cancel: || -> bool,
+    fallback_total: Option<u64>,
+    on_progress: |DownloadProgressEvent| -> (),
+) -> Vec<u8> needs { std.sys.Process } fails { HttpNativeError } {
+    if check_cancel() {
+        fail HttpNativeError.Cancelled
+    }
+
+    let child = spawn_http_helper(url, accept, timeout_ms)?
+    on_progress(.Started { content_length: fallback_total })
+
+    let out = Vec.new<u8>()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+
+    loop {
+        if check_cancel() {
+            std.sys.IoChild.abort(move child)
+            fail HttpNativeError.Cancelled
+        }
+        buf.clear()
+        let read_res: Result<u64, std.sys.IoError> =
+            try child.read_stdout_within(mut buf, 200_000_000u64)
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                if out.len() + n > max_bytes {
+                    std.sys.IoChild.abort(move child)
+                    fail HttpNativeError.TooLarge
+                }
+                out.push_bytes(buf.view_of())
+                on_progress(.Chunk { delta: n.to_i64() })
+            }
+            .Err(err) => {
+                if err.kind is .TimedOut || err.kind is .WouldBlock {
+                    continue
+                }
+                std.sys.IoChild.abort(move child)
+                fail HttpNativeError.Transport { message: "HTTP read error: ${err.kind.message()}" }
+            }
+        }
+    }
+
+    if check_cancel() {
+        std.sys.IoChild.abort(move child)
+        fail HttpNativeError.Cancelled
+    }
+
+    let exit = std.sys.IoChild.wait(move child) catch {
+        e => fail HttpNativeError.Transport { message: "HTTP wait failed: ${e.kind.message()}" }
+    }
+    if !(exit is .Code { code: 0 }) {
+        fail HttpNativeError.Transport { message: "HTTP request failed" }
+    }
+
+    on_progress(.Finished)
+    out
+}
+
+// ============================================================================
+// Unified Cross-Platform Public HTTP Entry Points
+// ============================================================================
+
+pub fn native_http_get(
+    url: str,
+    accept: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Process, WinHttpSys } fails { HttpNativeError } {
+    let parsed = parse_http_url(url)?
+    if std.os.target() is .Windows {
+        winhttp_fetch(parsed, accept, timeout_ms, max_bytes, { => false }, .None, { _ => () })?
+    } else {
+        posix_http_fetch(url, accept, timeout_ms, max_bytes, { => false }, .None, { _ => () })?
+    }
+}
+
+pub fn native_http_download(
+    url: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+    known_size: Option<u64>,
+    cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    on_progress: |DownloadProgressEvent| -> (),
+) -> Vec<u8> needs { std.sys.Process, WinHttpSys } fails { HttpNativeError } {
+    let parsed = parse_http_url(url)?
+    if std.os.target() is .Windows {
+        winhttp_fetch(
+            parsed,
+            "",
+            timeout_ms,
+            max_bytes,
+            { => cancel_flag.with { a => a.load(.Acquire) != 0u64 } },
+            known_size,
+            on_progress,
+        )?
+    } else {
+        posix_http_fetch(
+            url,
+            "",
+            timeout_ms,
+            max_bytes,
+            { => cancel_flag.with { a => a.load(.Acquire) != 0u64 } },
+            known_size,
+            on_progress,
+        )?
+    }
+}
+
+test "HTTP-NATIVE: URL parsing, scheme safety, and pre-cancelled download handling" {
+    let p1 = parse_http_url("https://api.github.com/repos/ywenhao/q-note/releases?per_page=20#top") catch {
+        _ => { assert false; return }
+    }
+    assert p1.is_https
+    assert p1.host == "api.github.com"
+    assert p1.port == 443u16
+    assert p1.path_and_query == "/repos/ywenhao/q-note/releases?per_page=20"
+
+    let p2 = parse_http_url("http://127.0.0.1:8080/a.png") catch {
+        _ => { assert false; return }
+    }
+    assert !p2.is_https
+    assert p2.host == "127.0.0.1"
+    assert p2.port == 8080u16
+    assert p2.path_and_query == "/a.png"
+
+    let p3 = parse_http_url("https://[::1]:8443?k=1") catch {
+        _ => { assert false; return }
+    }
+    assert p3.is_https
+    assert p3.host == "::1"
+    assert p3.port == 8443u16
+    assert p3.path_and_query == "/?k=1"
+
+    assert (try parse_http_url("file:///etc/passwd")) is .Err(_)
+    assert (try parse_http_url("https://example.com/\r\nX-Inject: 1")) is .Err(_)
+    assert (try parse_http_url("")) is .Err(_)
+
+    provide { std.sys.Host, WinHttpSys } {
+        let flag = std.sync.Shared.new(std.sync.Atomic.new(1u64))
+        defer std.sync.Shared.release(move flag)
+        let res = try native_http_download(
+            "https://example.com/pkg.zip",
+            5_000u64,
+            1024u64,
+            .None,
+            flag,
+            { _ => () },
+        )
+        assert res is .Err(HttpNativeError.Cancelled)
+    }
+}

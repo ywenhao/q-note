@@ -318,3 +318,159 @@ test "DB-008..012: mid-transaction fault injection guarantees ACID rollback on a
         assert final_d.notes.len() == 3u64
     }
 }
+
+test "DB-013: sqlite_codec varint edges, multi-level B-trees, overflow chains, and bsqlite/sqlite3 interoperability" {
+    provide { std.sys.Host } {
+        // 1. Varint round-trip across 1..9 byte boundaries.
+        let samples: Vec<u64> = [
+            0u64,
+            1u64,
+            127u64,
+            128u64,
+            16383u64,
+            16384u64,
+            2097151u64,
+            2097152u64,
+            0x00FF_FFFF_FFFF_FFFFu64,
+            0x0100_0000_0000_0000u64,
+            0x7FFF_FFFF_FFFF_FFFFu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+        ]
+        for v in samples {
+            let buf = Vec.new<u8>()
+            sqlite_write_varint(mut buf, v)
+            assert buf.len() == sqlite_varint_len(v)
+            let (dec, next_pos) = sqlite_read_varint(buf.view_of(), 0u64) catch {
+                _ => { assert false; return }
+            }
+            assert dec == v
+            assert next_pos == buf.len()
+        }
+
+        // 2. Build large dataset forcing multi-level Table + Index B-trees and large overflow chains.
+        let dir = make_test_dir("db013")
+        defer cleanup_test_dir(dir, ["large.db"])
+        let db_path = "$dir/large.db"
+
+        let big_payload = "data:image/png;base64,"
+        let chunk = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        // 64 * 1600 = 102,400 bytes -> spans ~26 SQLite overflow pages.
+        for _ in 0u64..1600u64 {
+            big_payload = "$big_payload$chunk"
+        }
+
+        let notes = Vec.new<Note>()
+        for i in 0u64..320u64 {
+            let id = "note-${1000u64 + i}"
+            let pinned = (i % 3u64) == 0u64
+            let sort_order = if (i % 2u64) == 0u64 { -(i.to_i64() * 10i64) } else { i.to_i64() * 7i64 }
+            let atts = Vec.new<NoteAttachment>()
+            if i == 0u64 {
+                atts.push(NoteAttachment {
+                    id: "att-big-0",
+                    kind: .Image,
+                    source: .Data,
+                    value: big_payload.clone(),
+                    name: .Some("large.png"),
+                    created_at: 1000i64,
+                })
+            } else if i < 200u64 {
+                atts.push(NoteAttachment {
+                    id: "att-${1000u64 + i}-a",
+                    kind: .File,
+                    source: .Path,
+                    value: "/tmp/file-$i.txt",
+                    name: .Some("file-$i.txt"),
+                    created_at: (i * 10u64).to_i64(),
+                })
+                atts.push(NoteAttachment {
+                    id: "att-${1000u64 + i}-b",
+                    kind: .Image,
+                    source: .Url,
+                    value: "https://example.test/img/$i.webp",
+                    name: .None,
+                    created_at: (i * 10u64 + 5u64).to_i64(),
+                })
+            }
+            notes.push(Note {
+                id: move id,
+                content: "便签内容 #$i 🚀 — line 1\nline 2",
+                color: "#d0ebff",
+                pinned,
+                sort_order,
+                text_height: if (i % 4u64) == 0u64 { .Some(72i64) } else { .None },
+                attachments: move atts,
+                created_at: (1_700_000_000_000u64 + i).to_i64(),
+                updated_at: (1_700_000_100_000u64 + (i * 3u64)).to_i64(),
+            })
+        }
+
+        let st = Storage.new(db_path, .Zh)
+        st.replace_app_data(AppData {
+            notes: move notes,
+            settings: AppSettings { language: .Zh, always_on_top: true },
+        }) catch {
+            _ => { assert false; return }
+        }
+
+        // 3. Re-read with our codec and verify exact counts and large overflow payload.
+        let reloaded = st.load_app_data() catch { _ => { assert false; return } }
+        assert reloaded.notes.len() == 320u64
+        let found_big = false
+        for n in reloaded.notes {
+            if n.id == "note-1000" {
+                assert n.attachments.len() == 1u64
+                assert n.attachments[0u64].value == big_payload
+                found_big = true
+            }
+        }
+        assert found_big
+
+        // 4. Open the generated .db with independent full SQLite engine (`bsqlite`) to verify
+        //    schema, table B-trees, index B-trees, overflow pages, and full SQL query/mutation compatibility!
+        let check_db = bsqlite.Database.open_rw(db_path) catch { _ => { assert false; return } }
+        defer check_db.close()
+
+        let c_notes = check_db.query("SELECT COUNT(*) FROM notes") catch { _ => { assert false; return } }
+        assert c_notes.rows.len() == 1u64
+        assert c_notes.rows[0u64].vals[0u64] is .Int(320i64)
+
+        let c_atts = check_db.query("SELECT COUNT(*) FROM attachments") catch { _ => { assert false; return } }
+        assert c_atts.rows[0u64].vals[0u64] is .Int(399i64)
+
+        let big_rs = check_db.query("SELECT value FROM attachments WHERE id = 'att-big-0'") catch {
+            _ => { assert false; return }
+        }
+        assert big_rs.rows.len() == 1u64
+        match big_rs.rows[0u64].vals[0u64] {
+            .Text(raw) => {
+                let s = std.text.from_utf8(raw) ?? ""
+                assert s == big_payload
+            }
+            _ => assert false
+        }
+
+        // Verify PRAGMA integrity_check via independent full SQLite engine.
+        let ic = check_db.query("PRAGMA integrity_check") catch { _ => { assert false; return } }
+        assert ic.rows.len() == 1u64
+        match ic.rows[0u64].vals[0u64] {
+            .Text(raw) => {
+                let s = std.text.from_utf8(raw) ?? ""
+                assert s == "ok"
+            }
+            _ => assert false
+        }
+
+        // Mutate via full SQL engine (using our indexes!) and verify our reader sees the changes.
+        let _ = check_db.exec("DELETE FROM notes WHERE id = 'note-1001'") catch { _ => { assert false; return } }
+        let _ = check_db.exec("INSERT INTO notes (id, content, color, pinned, text_height, created_at, updated_at, sort_order) VALUES ('ext-sql-1', 'written by SQL engine', '#ffe8cc', 1, 99, 500, 600, -999999)") catch {
+            _ => { assert false; return }
+        }
+
+        let after_sql = st.load_app_data() catch { _ => { assert false; return } }
+        assert after_sql.notes.len() == 320u64
+        assert after_sql.notes[0u64].id == "ext-sql-1"
+        assert after_sql.notes[0u64].content == "written by SQL engine"
+        assert after_sql.notes[0u64].text_height == .Some(99i64)
+    }
+}

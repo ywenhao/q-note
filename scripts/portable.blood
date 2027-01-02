@@ -3,10 +3,10 @@
 // the app's native dependencies are available.
 namespace q_note.portable
 
-const APP_VERSION: str = "0.3.0"
-const RELEASE_TAG: str = "blood-v0.3.0"
+const APP_VERSION: str = "0.3.1"
+const RELEASE_TAG: str = "blood-v0.3.1"
 const REPO_SLUG: str = "ywenhao/q-note"
-const BUNDLE_BUILD: str = "3"
+const BUNDLE_BUILD: str = "4"
 const WGPU: str = "v29.0.1.1"
 
 struct Asset {
@@ -225,9 +225,9 @@ fn pack(target: str, binary: str, name: str, win_cross: bool)
     if mac {
         run("ditto", ["-c", "-k", "--keepParent", dist.clone(), file.clone()], .Inherit)?
     } else if win_cross {
-        // Cross-packaging Windows zip on Linux using zip CLI.
+        // Cross-packaging Windows zip on Linux using zip CLI at maximum compression.
         let cmd = std.sys.command("zip")
-        cmd.args = ["-r", "-q", file.clone(), base.clone()]
+        cmd.args = ["-9", "-r", "-q", file.clone(), base.clone()]
         cmd.cwd = tmp.path()
         cmd.stdout = .Inherit
         cmd.stderr = .Inherit
@@ -238,7 +238,11 @@ fn pack(target: str, binary: str, name: str, win_cross: bool)
     } else if is_win_pkg {
         run("tar", ["-acf", file.clone(), "-C", tmp.path(), base.clone()], .Inherit)?
     } else {
-        run("tar", ["-cJf", file.clone(), "-C", tmp.path(), base.clone()], .Inherit)?
+        // Use architecture-aware BCJ + LZMA2 preset 9e for smaller .tar.xz (standard tar -xJf compatible).
+        let tar_file = tmp.join("$base.tar")?
+        run("tar", ["-cf", tar_file.clone(), "-C", tmp.path(), base.clone()], .Inherit)?
+        let bcj = if target == "linux-arm64" { "--arm64" } else { "--x86" }
+        run("xz", [bcj, "--lzma2=preset=9e", tar_file], .Inherit)?
     }
     let dest = std.path.join(out, base)
     install(dist, dest)?

@@ -14,7 +14,7 @@
 
 ## 项目说明
 
-`blood` 分支将 Q Note **100% 纯 Blood 0.0.30 重写**，仓库内零 JavaScript、TypeScript、WebView、Rust、C、C++、Python 或 Shell 源码。多窗口原生 GPU 界面（`ui` / `ui.app` / `ui.desktop`）、纯 Blood SQLite 3 存储（`bsqlite`）、HTTP/TLS 更新器（`http` / `tls`）、图片与 SVG 解码（`image` / `svg`）、零分配矢量图标、应用图标生成器、便携打包脚本、Linux→Windows 交叉编译脚本及全量测试全部由 `.blood` 编写。
+`blood` 分支将 Q Note **100% 纯 Blood 0.0.30 重写**，仓库内零 JavaScript、TypeScript、WebView、Rust、C、C++、Python 或 Shell 源码。多窗口原生 GPU 界面（`ui` / `ui.app` / `ui.desktop`）、内置纯 Blood SQLite 3 文件格式存储引擎（`sqlite_codec.blood`）、系统原生 HTTP 更新器（Windows `WinHTTP` / Linux & macOS 流式 `curl`/`wget`）、图片与 SVG 解码（`image` / `svg`）、零分配矢量图标、应用图标生成器、便携打包脚本、Linux→Windows 交叉编译脚本及全量测试全部由 `.blood` 编写。
 
 完整保留 [docs/FEATURES.md](./docs/FEATURES.md)、[docs/TEST_CASES.md](./docs/TEST_CASES.md) 与 [docs/WINDOWS_REGRESSIONS.md](./docs/WINDOWS_REGRESSIONS.md) 中定义的产品行为、视觉规格和 `~/.q-note/q-note.db` 数据库格式兼容（含活动 WAL 旧库迁移与 v1/v2/v3 无损升级）。
 
@@ -31,7 +31,7 @@ blood run --frozen
 
 | 命令 | 说明 |
 | --- | --- |
-| `blood pkg fetch` | 拉取 `package.lock` 锁定的全部 23 个 Blood 依赖 |
+| `blood pkg fetch` | 拉取 `package.lock` 锁定的全部 18 个 Blood 依赖 |
 | `blood check --frozen` | 类型检查与所有权校验 |
 | `blood lint --frozen` | 静态健全性与代码规范检查 |
 | `blood test --frozen` | 运行全量纯 Blood 测试（含 `verify` 属性测试、故障注入 SQLite、无头 UI） |
@@ -56,8 +56,8 @@ blood run --frozen
 | --- | --- |
 | 语言与编译器 | Blood 0.0.30 |
 | 多窗口原生 UI | `ui`、`ui.app`、`ui.desktop`、`ui.doc`、`ui.authority`、`motion` |
-| 数据持久化 | `bsqlite`（兼容 `~/.q-note/q-note.db` SQLite 3，支持 WAL 与 ACID 事务） |
-| 网络与更新 | `http`、`tls.Unaudited`（仅检查 `blood-v*` 通道，校验大小与 SHA-256） |
+| 数据持久化 | 内置纯 Blood SQLite 3 文件格式引擎（`sqlite_codec.blood`，兼容 `~/.q-note/q-note.db`、WAL 回放与原子持久化，测试与 `bsqlite` 双向校验） |
+| 网络与更新 | 系统原生 HTTP（Windows `WinHTTP`、Linux/macOS 流式 `curl`/`wget`；仅检查 `blood-v*` 通道，校验大小与 SHA-256） |
 | 图片与图标 | `image`、`svg`、零堆分配 `@budget(max_heap_allocs: 0)` 矢量图标 |
 | 时区与调度 | `time`（导出文件本地时间命名与每日 17:00 定时更新检查） |
 | 自动化测试 | `blood test`、`verify` 属性测试、事务故障注入与无头 `ui.Scene` 渲染验证 |

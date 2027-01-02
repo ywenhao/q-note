@@ -4,7 +4,7 @@ namespace q_note
 pub const APP_ID: str = "com.qnote.app"
 pub const APP_NAME: str = "Q Note"
 pub const APP_BIN: str = "q-note"
-pub const APP_VERSION: str = "0.3.0"
+pub const APP_VERSION: str = "0.3.1"
 pub const RELEASE_TAG_PREFIX: str = "blood-v"
 pub const REPO_OWNER: str = "ywenhao"
 pub const REPO_NAME: str = "q-note"

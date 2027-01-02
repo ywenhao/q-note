@@ -97,7 +97,7 @@ jobs:
       - run: blood run scripts/windows_cross.blood
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows-binary
+          name: intermediate-windows-binary
           path: build/q-note.exe
           if-no-files-found: error
           retention-days: 1
@@ -130,7 +130,7 @@ jobs:
           'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
       - uses: actions/download-artifact@v4
         with:
-          name: release-windows-binary
+          name: intermediate-windows-binary
           path: build
       - run: blood run scripts/portable.blood
       - name: Verify extracted Windows archive
@@ -163,6 +163,7 @@ jobs:
           version: 0.0.30
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-stage
           merge-multiple: true
       - name: Generate SHA256SUMS, blood-latest.json, and publish non-latest release

@@ -27,7 +27,7 @@ fn check_png_header(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 fn verify(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     // 1. Version flag check.
     let (v_code, v_out) = run_capture(exe, ["--version"])?
-    if v_code != 0i32 || !v_out.contains("q-note 0.3.0") {
+    if v_code != 0i32 || !v_out.contains("q-note 0.3.1") {
         fail std.sys.io(.Invalid, "--version failed: code=$v_code out='$v_out'")
     }
 

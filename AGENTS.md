@@ -2,7 +2,7 @@
 
 ## Project
 
-Q Note (`blood` branch) is a 100% pure-Blood 0.0.30 native desktop application built with Blood's native GPU UI toolkit (`ui`, `ui.app`, `ui.desktop`), pure-Blood SQLite 3 (`bsqlite`), pure-Blood HTTP/TLS (`http`, `tls`), pure-Blood image/SVG decoding (`image`, `svg`), and time-zone support (`time`). Zero C, C++, Rust, JS/TS, Python, or shell source code lives in this repository.
+Q Note (`blood` branch) is a 100% pure-Blood 0.0.30 native desktop application built with Blood's native GPU UI toolkit (`ui`, `ui.app`, `ui.desktop`), a built-in pure-Blood SQLite 3 file-format codec (`sqlite_codec.blood`, verified against `bsqlite` in tests), native OS HTTP (`WinHTTP` on Windows, streaming `curl`/`wget` on Linux/macOS), pure-Blood image/SVG decoding (`image`, `svg`), and time-zone support (`time`). Zero C, C++, Rust, JS/TS, Python, or shell source code lives in this repository.
 
 ## Commands
 

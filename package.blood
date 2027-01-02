@@ -1,6 +1,6 @@
 Package {
     name: "q-note"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "q_note.main"
     toolchain: "0.0.30"
     windows: Windows {
@@ -26,9 +26,19 @@ Package {
             "CreateRectRgn",
             "DeleteObject",
             "SetWindowRgn",
+            "WinHttpOpen",
+            "WinHttpSetTimeouts",
+            "WinHttpConnect",
+            "WinHttpOpenRequest",
+            "WinHttpAddRequestHeaders",
+            "WinHttpSendRequest",
+            "WinHttpReceiveResponse",
+            "WinHttpQueryHeaders",
+            "WinHttpReadData",
+            "WinHttpCloseHandle",
         ]
         macos: Link { frameworks: ["CoreFoundation"] }
-        windows: Link { libs: ["advapi32", "gdi32", "user32", "kernel32"] }
+        windows: Link { libs: ["advapi32", "gdi32", "user32", "kernel32", "winhttp"] }
     } }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
@@ -37,18 +47,12 @@ Package {
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui.doc", source: .Blood }
         Dep { name: "motion", source: .Blood }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "image", source: .Blood }
         Dep { name: "svg", source: .Blood }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
-        Dep { name: "tls", source: .Blood, caps: [.Fs] }
-    ]
-    grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

@@ -284,15 +284,15 @@ test "UPDATE-001..022 & DRAFT-004..010: full updater lifecycle, cancellation, SH
         defer clean_app_test_dir(dir)
         let db_path = "$dir/q-note.db"
 
-        let payload: [u8] = "fake-release-archive-bytes-for-q-note-0.3.1"
+        let payload: [u8] = "fake-release-archive-bytes-for-q-note-9.9.9"
         let sha = std.enc.hex_str(std.crypto.sha256(payload))
         let rel = ReleaseInfo {
-            version: "0.3.1",
-            tag: "blood-v0.3.1",
+            version: "9.9.9",
+            tag: "blood-v9.9.9",
             notes: .Some("Bug fixes"),
-            release_url: release_tag_url("0.3.1"),
+            release_url: release_tag_url("9.9.9"),
             asset: .Some(UpdateAsset {
-                url: "https://github.com/ywenhao/q-note/releases/download/blood-v0.3.1/q-note.tar.xz",
+                url: "https://github.com/ywenhao/q-note/releases/download/blood-v9.9.9/q-note.tar.xz",
                 size: payload.len,
                 sha256: sha.clone(),
                 format: "tar.xz",
@@ -303,7 +303,7 @@ test "UPDATE-001..022 & DRAFT-004..010: full updater lifecycle, cancellation, SH
 
         let s = boot_test_app(db_path, .Zh, 100_000i64, .None)
 
-        // Manual check discovers v0.3.1.
+        // Manual check discovers v9.9.9.
         dispatch_msg(mut s, .CheckUpdates { silent: false, now_ms: 100_100i64 })
         assert s.update.available.is_some()
 
@@ -324,7 +324,7 @@ test "UPDATE-001..022 & DRAFT-004..010: full updater lifecycle, cancellation, SH
         // Bad SHA-256 aborts before install (UPDATE-014).
         let bad_rel = rel.clone_info()
         bad_rel.asset = .Some(UpdateAsset {
-            url: "https://github.com/ywenhao/q-note/releases/download/blood-v0.3.1/q-note.tar.xz",
+            url: "https://github.com/ywenhao/q-note/releases/download/blood-v9.9.9/q-note.tar.xz",
             size: payload.len,
             sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
             format: "tar.xz",

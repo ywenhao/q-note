@@ -1,0 +1,1702 @@
+namespace q_note
+
+// ============================================================================
+// Pure-Blood Standard SQLite 3 File Format Codec (Reader + WAL Replay + Writer)
+// Reads & writes 100% standard SQLite 3 (.db) files compatible with libsqlite3,
+// bsqlite, and legacy Tauri Q Note installations (including active WAL files
+// and v1/v2/v3 schema layouts).
+// ============================================================================
+
+const SQLITE_PAGE_SIZE: u64 = 4096u64
+const SQLITE_USABLE_SIZE: u64 = 4096u64
+const SQLITE_TABLE_MAX_LOCAL: u64 = 4061u64
+const SQLITE_INDEX_MAX_LOCAL: u64 = 1002u64
+const SQLITE_MIN_LOCAL: u64 = 489u64
+const SQLITE_OVF_PAYLOAD: u64 = 4092u64
+
+const SQL_NOTES_DDL: str =
+    "CREATE TABLE notes (id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL, color TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, text_height INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0)"
+const SQL_ATTACHMENTS_DDL: str =
+    "CREATE TABLE attachments (id TEXT PRIMARY KEY NOT NULL, note_id TEXT NOT NULL, source TEXT NOT NULL, value TEXT NOT NULL, name TEXT, created_at INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'image', FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE)"
+const SQL_SETTINGS_DDL: str =
+    "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+const SQL_IDX_ATTACHMENTS_DDL: str =
+    "CREATE INDEX idx_attachments_note ON attachments (note_id, created_at ASC)"
+const SQL_IDX_NOTES_SORT_DDL: str =
+    "CREATE INDEX idx_notes_sort ON notes (pinned DESC, sort_order ASC, updated_at DESC)"
+
+pub enum SqlVal {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+pub struct SqlSnapshot {
+    pub notes: Vec<Note>
+    pub attachments: Vec<(str, NoteAttachment)>
+    pub settings: Vec<(str, str)>
+}
+
+pub fn SqlVal.as_str(v: SqlVal) -> Option<str> {
+    match v {
+        .Text(s) => .Some(s.clone())
+        .Int(n) => .Some("$n")
+        .Real(f) => .Some("$f")
+        .Blob(bytes) => {
+            let s = std.text.from_utf8(bytes) ?? return .None
+            .Some(s)
+        }
+        .Null => .None
+    }
+}
+
+pub fn SqlVal.as_i64(v: SqlVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Real(f) => {
+            if std.f64.is_finite(f) {
+                .Some(f.round().to_i64())
+            } else {
+                .None
+            }
+        }
+        .Text(s) => {
+            let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+            parsed
+        }
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Low-level SQLite Varint, Integer, and UTF-16 Helpers
+// ============================================================================
+
+priv fn read_u16_be(b: [u8], off: u64) -> u16 fails { StorageError } {
+    if off + 2u64 > b.len {
+        fail StorageError.Db { message: "SQLite truncated u16" }
+    }
+    std.bytes.load_u16_be(b, off)
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 fails { StorageError } {
+    if off + 4u64 > b.len {
+        fail StorageError.Db { message: "SQLite truncated u32" }
+    }
+    std.bytes.load_u32_be(b, off)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 fails { StorageError } {
+    if off + 4u64 > b.len {
+        fail StorageError.Db { message: "SQLite truncated u32le" }
+    }
+    std.bytes.load_u32_le(b, off)
+}
+
+priv fn put_u16_be(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = ((v >> 8u16) & 0xFFu16).to_u8()
+    dst[off + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+priv fn put_u32_be(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+// SQLite 1..9 byte varint decoder (first 8 bytes use 7 bits each; 9th uses all 8 bits).
+pub fn sqlite_read_varint(b: [u8], start: u64) -> (u64, u64) fails { StorageError } {
+    let val = 0u64
+    for i in 0u64..8u64 {
+        let pos = start + i
+        if pos >= b.len {
+            fail StorageError.Db { message: "SQLite truncated varint" }
+        }
+        let byte = b[pos]
+        val = (val << 7u64) | (byte & 0x7Fu8).to_u64()
+        if (byte & 0x80u8) == 0u8 {
+            return (val, pos + 1u64)
+        }
+    }
+    let pos8 = start + 8u64
+    if pos8 >= b.len {
+        fail StorageError.Db { message: "SQLite truncated 9-byte varint" }
+    }
+    val = (val << 8u64) | b[pos8].to_u64()
+    (val, pos8 + 1u64)
+}
+
+pub fn sqlite_varint_len(v: u64) -> u64 {
+    if v < 0x80u64 { return 1u64 }
+    if v < 0x4000u64 { return 2u64 }
+    if v < 0x20_0000u64 { return 3u64 }
+    if v < 0x1000_0000u64 { return 4u64 }
+    if v < 0x08_0000_0000u64 { return 5u64 }
+    if v < 0x0400_0000_0000u64 { return 6u64 }
+    if v < 0x02_0000_0000_0000u64 { return 7u64 }
+    if v < 0x0100_0000_0000_0000u64 { return 8u64 }
+    9u64
+}
+
+pub fn sqlite_write_varint(mut out: Vec<u8>, v: u64) {
+    if v >= 0x0100_0000_0000_0000u64 {
+        out.push((((v >> 57u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((((v >> 50u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((((v >> 43u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((((v >> 36u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((((v >> 29u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((((v >> 22u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((((v >> 15u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((((v >> 8u64) & 0x7Fu64) | 0x80u64).to_u8())
+        out.push((v & 0xFFu64).to_u8())
+        return
+    }
+    let len = sqlite_varint_len(v)
+    let i = len
+    while i > 1u64 {
+        i -= 1u64
+        let shift = i * 7u64
+        out.push((((v >> shift) & 0x7Fu64) | 0x80u64).to_u8())
+    }
+    out.push((v & 0x7Fu64).to_u8())
+}
+
+priv fn decode_signed_be(b: [u8], off: u64, n: u64) -> i64 fails { StorageError } {
+    if off + n > b.len {
+        fail StorageError.Db { message: "SQLite truncated integer field" }
+    }
+    match n {
+        1u64 => b[off].to_i8().to_i64()
+        2u64 => std.bytes.load_i16_be(b, off).to_i64()
+        3u64 => std.bytes.load_i24_be(b, off).to_i64()
+        4u64 => std.bytes.load_i32_be(b, off).to_i64()
+        6u64 => {
+            let hi = std.bytes.load_i16_be(b, off).to_i64() << 32i64
+            let lo = std.bytes.load_u32_be(b, off + 2u64).to_u64().to_i64()
+            hi | lo
+        }
+        8u64 => std.bytes.load_i64_be(b, off)
+        _ => fail StorageError.Db { message: "Invalid SQLite integer width" }
+    }
+}
+
+priv fn decode_text_bytes(raw: [u8], text_enc: u32) -> str {
+    if text_enc == 1u32 {
+        return std.text.from_utf8_slice(raw) ?? ""
+    }
+    let is_be = text_enc == 3u32
+    let units = Vec.with_capacity<u16>(raw.len / 2u64)
+    let i = 0u64
+    while i + 1u64 < raw.len {
+        let u = if is_be {
+            ((raw[i].to_u16() << 8u16) | raw[i + 1u64].to_u16())
+        } else {
+            (raw[i].to_u16() | (raw[i + 1u64].to_u16() << 8u16))
+        }
+        units.push(u)
+        i += 2u64
+    }
+    utf16_to_utf8(units.view_of())
+}
+
+// ============================================================================
+// SQLite Record Encoder / Decoder
+// ============================================================================
+
+priv fn decode_record(payload: [u8], text_enc: u32) -> Vec<SqlVal> fails { StorageError } {
+    let (hdr_len, pos) = sqlite_read_varint(payload, 0u64)?
+    if hdr_len < 1u64 || hdr_len > payload.len {
+        fail StorageError.Db { message: "Invalid SQLite record header length" }
+    }
+    let serials = Vec.new<u64>()
+    let at = pos
+    while at < hdr_len {
+        let (st, next_at) = sqlite_read_varint(payload, at)?
+        serials.push(st)
+        at = next_at
+    }
+    if at != hdr_len {
+        fail StorageError.Db { message: "Misaligned SQLite record header" }
+    }
+
+    let vals = Vec.with_capacity<SqlVal>(serials.len())
+    let body = hdr_len
+    for st in serials {
+        if st == 0u64 {
+            vals.push(.Null)
+        } else if st == 1u64 {
+            vals.push(.Int(decode_signed_be(payload, body, 1u64)?))
+            body += 1u64
+        } else if st == 2u64 {
+            vals.push(.Int(decode_signed_be(payload, body, 2u64)?))
+            body += 2u64
+        } else if st == 3u64 {
+            vals.push(.Int(decode_signed_be(payload, body, 3u64)?))
+            body += 3u64
+        } else if st == 4u64 {
+            vals.push(.Int(decode_signed_be(payload, body, 4u64)?))
+            body += 4u64
+        } else if st == 5u64 {
+            vals.push(.Int(decode_signed_be(payload, body, 6u64)?))
+            body += 6u64
+        } else if st == 6u64 {
+            vals.push(.Int(decode_signed_be(payload, body, 8u64)?))
+            body += 8u64
+        } else if st == 7u64 {
+            if body + 8u64 > payload.len {
+                fail StorageError.Db { message: "SQLite truncated real field" }
+            }
+            let f = std.f64.from_bits(std.bytes.load_u64_be(payload, body))
+            body += 8u64
+            if std.f64.is_nan(f) {
+                vals.push(.Null)
+            } else {
+                vals.push(.Real(f))
+            }
+        } else if st == 8u64 {
+            vals.push(.Int(0i64))
+        } else if st == 9u64 {
+            vals.push(.Int(1i64))
+        } else if st >= 12u64 {
+            let n = (st - 12u64) >> 1u64
+            if body + n > payload.len {
+                fail StorageError.Db { message: "SQLite truncated blob/text field" }
+            }
+            let slice = payload[body..(body + n)]
+            body += n
+            if (st & 1u64) == 0u64 {
+                vals.push(.Blob(slice.to_vec()))
+            } else {
+                vals.push(.Text(decode_text_bytes(slice, text_enc)))
+            }
+        } else {
+            vals.push(.Null)
+        }
+    }
+    vals
+}
+
+priv fn int_serial_type(n: i64) -> u64 {
+    if n == 0i64 { return 8u64 }
+    if n == 1i64 { return 9u64 }
+    if n >= -128i64 && n <= 127i64 { return 1u64 }
+    if n >= -32768i64 && n <= 32767i64 { return 2u64 }
+    if n >= -8388608i64 && n <= 8388607i64 { return 3u64 }
+    if n >= -2147483648i64 && n <= 2147483647i64 { return 4u64 }
+    if n >= -140737488355328i64 && n <= 140737488355327i64 { return 5u64 }
+    6u64
+}
+
+priv fn push_signed_be(mut out: Vec<u8>, n: i64, st: u64) {
+    if st == 8u64 || st == 9u64 { return }
+    let width = match st {
+        1u64 => 1u64
+        2u64 => 2u64
+        3u64 => 3u64
+        4u64 => 4u64
+        5u64 => 6u64
+        _ => 8u64
+    }
+    let i = width
+    while i > 0u64 {
+        i -= 1u64
+        let shift = (i * 8u64).to_i64()
+        out.push(((n >> shift) & 0xFFi64).to_u8())
+    }
+}
+
+priv fn encode_record(vals: [SqlVal]) -> Vec<u8> {
+    let serials = Vec.with_capacity<u64>(vals.len)
+    let serial_bytes_len = 0u64
+    let body_len = 0u64
+
+    for v in vals {
+        let st = match v {
+            .Null => 0u64
+            .Int(n) => int_serial_type(n)
+            .Real(_) => 7u64
+            .Text(s) => 13u64 + 2u64 * s.len()
+            .Blob(b) => 12u64 + 2u64 * b.len()
+        }
+        serials.push(st)
+        serial_bytes_len += sqlite_varint_len(st)
+        let field_len = match st {
+            0u64 => 0u64
+            1u64 => 1u64
+            2u64 => 2u64
+            3u64 => 3u64
+            4u64 => 4u64
+            5u64 => 6u64
+            6u64 => 8u64
+            7u64 => 8u64
+            8u64 => 0u64
+            9u64 => 0u64
+            _ => (st - 12u64) >> 1u64
+        }
+        body_len += field_len
+    }
+
+    let hdr_len = serial_bytes_len + 1u64
+    let prefix_len = sqlite_varint_len(hdr_len)
+    if prefix_len != 1u64 {
+        hdr_len = serial_bytes_len + prefix_len
+        let p2 = sqlite_varint_len(hdr_len)
+        if p2 != prefix_len {
+            hdr_len = serial_bytes_len + p2
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(hdr_len + body_len)
+    sqlite_write_varint(mut out, hdr_len)
+    for st in serials {
+        sqlite_write_varint(mut out, st)
+    }
+    for i in 0u64..vals.len {
+        let st = serials[i]
+        match vals[i] {
+            .Null => {}
+            .Int(n) => push_signed_be(mut out, n, st)
+            .Real(f) => {
+                let bits = f.to_bits()
+                push_u32_be(mut out, ((bits >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+                push_u32_be(mut out, (bits & 0xFFFF_FFFFu64).to_u32())
+            }
+            .Text(s) => {
+                let sb: [u8] = s
+                out.push_bytes(sb)
+            }
+            .Blob(b) => {
+                out.push_bytes(b.view_of())
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// SQLite WAL Replay + Page Reader
+// ============================================================================
+
+@overflow(wrap)
+priv fn wal_checksum(
+    data: [u8],
+    big_endian: bool,
+    init_s0: u32,
+    init_s1: u32,
+) -> (u32, u32) fails { StorageError } {
+    let s0 = init_s0
+    let s1 = init_s1
+    let off = 0u64
+    while off + 8u64 <= data.len {
+        let x0 = if big_endian { read_u32_be(data, off)? } else { read_u32_le(data, off)? }
+        let x1 = if big_endian { read_u32_be(data, off + 4u64)? } else { read_u32_le(data, off + 4u64)? }
+        s0 = s0 + x0 + s1
+        s1 = s1 + x1 + s0
+        off += 8u64
+    }
+    (s0, s1)
+}
+
+priv struct SqliteReader {
+    main_bytes: Vec<u8>
+    wal_pages: Map<u32, Vec<u8>>
+    page_size: u64
+    usable_size: u64
+    db_pages: u32
+    text_enc: u32
+}
+
+priv fn open_sqlite_reader(path: str) -> Option<SqliteReader>
+    needs { std.sys.Fs } fails { StorageError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, path: p } => fail StorageError.Io { message: "$p: ${kind.message()}" }
+    }
+    if !exists {
+        return .None
+    }
+    let main_bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: p } => fail StorageError.Io { message: "$p: ${kind.message()}" }
+    }
+
+    let wal_path = "${path}-wal"
+    let has_wal = std.sys.Fs.exists(wal_path) ?? false
+    let wal_bytes = if has_wal {
+        std.sys.Fs.read(wal_path) catch {
+            std.sys.IoError { kind, path: p } => fail StorageError.Io { message: "$p: ${kind.message()}" }
+        }
+    } else {
+        Vec.new<u8>()
+    }
+
+    if main_bytes.is_empty() && wal_bytes.len() < 32u64 {
+        return .None
+    }
+
+    let wal_pages = Map.new<u32, Vec<u8>>()
+    let wal_db_pages = 0u32
+    let wal_page_size = 0u64
+
+    if wal_bytes.len() >= 32u64 {
+        let wb = wal_bytes.view_of()
+        let magic = read_u32_be(wb, 0u64)?
+        let format_ver = read_u32_be(wb, 4u64)?
+        let ps = read_u32_be(wb, 8u64)?.to_u64()
+        let valid_magic = magic == 0x377F_0682u32 || magic == 0x377F_0683u32
+        if valid_magic && format_ver == 3007000u32 && ps >= 512u64 && ps <= 65536u64 {
+            let be = magic == 0x377F_0683u32
+            let (hs0, hs1) = wal_checksum(wb[0u64..24u64], be, 0u32, 0u32)?
+            let exp_s0 = read_u32_be(wb, 24u64)?
+            let exp_s1 = read_u32_be(wb, 28u64)?
+            if hs0 == exp_s0 && hs1 == exp_s1 {
+                wal_page_size = ps
+                let salt1 = read_u32_be(wb, 16u64)?
+                let salt2 = read_u32_be(wb, 20u64)?
+                let s0 = hs0
+                let s1 = hs1
+                let frame_size = 24u64 + ps
+                let off = 32u64
+                let pending = Vec.new<(u32, Vec<u8>)>()
+                while off + frame_size <= wb.len {
+                    let pgno = read_u32_be(wb, off)?
+                    let commit_pages = read_u32_be(wb, off + 4u64)?
+                    let fs1 = read_u32_be(wb, off + 8u64)?
+                    let fs2 = read_u32_be(wb, off + 12u64)?
+                    if pgno == 0u32 || fs1 != salt1 || fs2 != salt2 {
+                        break
+                    }
+                    let (ns0, ns1) = wal_checksum(wb[off..(off + 8u64)], be, s0, s1)?
+                    let page_start = off + 24u64
+                    let (cs0, cs1) = wal_checksum(wb[page_start..(page_start + ps)], be, ns0, ns1)?
+                    let exp_fs0 = read_u32_be(wb, off + 16u64)?
+                    let exp_fs1 = read_u32_be(wb, off + 20u64)?
+                    if cs0 != exp_fs0 || cs1 != exp_fs1 {
+                        break
+                    }
+                    s0 = cs0
+                    s1 = cs1
+                    pending.push((pgno, wb[page_start..(page_start + ps)].to_vec()))
+                    if commit_pages > 0u32 {
+                        for (pno, pdata) in move pending {
+                            wal_pages.insert(pno, move pdata)
+                        }
+                        pending = Vec.new<(u32, Vec<u8>)>()
+                        wal_db_pages = commit_pages
+                    }
+                    off += frame_size
+                }
+            }
+        }
+    }
+
+    // Locate Page 1 (prefer committed WAL overlay when present).
+    let page1_bytes: Vec<u8> = match wal_pages.lookup(1u32) {
+        .Some(p1) => p1.clone()
+        .None => {
+            if main_bytes.len() < 100u64 {
+                fail StorageError.Db { message: "SQLite file header shorter than 100 bytes" }
+            }
+            main_bytes.view_of()[0u64..100u64].to_vec()
+        }
+    }
+
+    let p1 = page1_bytes.view_of()
+    if p1.len < 100u64 {
+        fail StorageError.Db { message: "SQLite page 1 shorter than 100 bytes" }
+    }
+    let expected_magic: [u8] = "SQLite format 3\0"
+    for i in 0u64..16u64 {
+        if p1[i] != expected_magic[i] {
+            fail StorageError.Db { message: "Not a valid SQLite 3 database file" }
+        }
+    }
+
+    let raw_ps = read_u16_be(p1, 16u64)?.to_u64()
+    let page_size = if raw_ps == 1u64 { 65536u64 } else { raw_ps }
+    if page_size < 512u64 || page_size > 65536u64 || (page_size & (page_size - 1u64)) != 0u64 {
+        fail StorageError.Db { message: "Invalid SQLite page size: $page_size" }
+    }
+    if wal_page_size != 0u64 && wal_page_size != page_size {
+        wal_pages.clear()
+        wal_db_pages = 0u32
+    }
+
+    let reserved = p1[20u64].to_u64()
+    if reserved >= page_size || page_size - reserved < 480u64 {
+        fail StorageError.Db { message: "Invalid SQLite reserved space" }
+    }
+    let usable_size = page_size - reserved
+
+    let hdr_pages = read_u32_be(p1, 28u64)?
+    let main_pages = (main_bytes.len() / page_size).to_u32()
+    let db_pages = if wal_db_pages > 0u32 {
+        wal_db_pages
+    } else if hdr_pages > 0u32 {
+        hdr_pages
+    } else {
+        main_pages
+    }
+
+    let text_enc = read_u32_be(p1, 56u64)?
+    let enc = if text_enc == 2u32 || text_enc == 3u32 { text_enc } else { 1u32 }
+
+    .Some(SqliteReader {
+        main_bytes: move main_bytes,
+        wal_pages: move wal_pages,
+        page_size,
+        usable_size,
+        db_pages,
+        text_enc: enc,
+    })
+}
+
+priv fn reader_get_page(r: SqliteReader, pgno: u32) -> Vec<u8> fails { StorageError } {
+    if pgno == 0u32 {
+        fail StorageError.Db { message: "Invalid SQLite page number 0" }
+    }
+    if r.wal_pages.lookup(pgno) is .Some(p) {
+        return p.clone()
+    }
+    let off = (pgno - 1u32).to_u64() * r.page_size
+    if off + r.page_size > r.main_bytes.len() {
+        fail StorageError.Db { message: "SQLite page $pgno out of file bounds" }
+    }
+    r.main_bytes.view_of()[off..(off + r.page_size)].to_vec()
+}
+
+priv fn read_table_cell_payload(
+    r: SqliteReader,
+    page: [u8],
+    payload_start: u64,
+    payload_len: u64,
+) -> Vec<u8> fails { StorageError } {
+    let u = r.usable_size
+    let max_local = u - 35u64
+    if payload_len <= max_local {
+        if payload_start + payload_len > page.len {
+            fail StorageError.Db { message: "SQLite local payload out of page bounds" }
+        }
+        return page[payload_start..(payload_start + payload_len)].to_vec()
+    }
+    let min_local = ((u - 12u64) * 32u64 / 255u64) - 23u64
+    let k = min_local + ((payload_len - min_local) % (u - 4u64))
+    let local_len = if k <= max_local { k } else { min_local }
+    if payload_start + local_len + 4u64 > page.len {
+        fail StorageError.Db { message: "SQLite overflow cell pointer out of bounds" }
+    }
+
+    let out = Vec.with_capacity<u8>(payload_len)
+    out.push_bytes(page[payload_start..(payload_start + local_len)])
+    let next_pg = read_u32_be(page, payload_start + local_len)?
+    let remaining = payload_len - local_len
+    let steps = 0u64
+    let max_steps = (r.db_pages.to_u64() + 16u64)
+
+    while remaining > 0u64 {
+        if next_pg == 0u32 || steps > max_steps {
+            fail StorageError.Db { message: "SQLite corrupt overflow page chain" }
+        }
+        steps += 1u64
+        let ovf_page = reader_get_page(r, next_pg)?
+        let ob = ovf_page.view_of()
+        next_pg = read_u32_be(ob, 0u64)?
+        let chunk = std.num.min(remaining, u - 4u64)
+        out.push_bytes(ob[4u64..(4u64 + chunk)])
+        remaining -= chunk
+    }
+    out
+}
+
+priv fn scan_table_btree(
+    r: SqliteReader,
+    root_pg: u32,
+) -> Vec<Vec<SqlVal>> fails { StorageError } {
+    let rows = Vec.new<Vec<SqlVal>>()
+    let visited = Map.new<u32, bool>()
+    let stack = Vec.new<u32>()
+    stack.push(root_pg)
+
+    while !stack.is_empty() {
+        let pgno = stack.pop() ?? break
+        if visited.lookup(pgno) is .Some(_) {
+            fail StorageError.Db { message: "SQLite B-tree page cycle detected" }
+        }
+        visited.insert(pgno, true)
+
+        let page_vec = reader_get_page(r, pgno)?
+        let page = page_vec.view_of()
+        let hdr_off = if pgno == 1u32 { 100u64 } else { 0u64 }
+        if hdr_off + 8u64 > page.len {
+            fail StorageError.Db { message: "SQLite B-tree page header truncated" }
+        }
+        let ptype = page[hdr_off]
+        let cell_count = read_u16_be(page, hdr_off + 3u64)?.to_u64()
+
+        if ptype == 0x0Du8 {
+            // Leaf table B-tree page.
+            let ptr_base = hdr_off + 8u64
+            for i in 0u64..cell_count {
+                let cell_off = read_u16_be(page, ptr_base + i * 2u64)?.to_u64()
+                let (payload_len, p1) = sqlite_read_varint(page, cell_off)?
+                let (_rowid, p2) = sqlite_read_varint(page, p1)?
+                let payload = read_table_cell_payload(r, page, p2, payload_len)?
+                rows.push(decode_record(payload.view_of(), r.text_enc)?)
+            }
+        } else if ptype == 0x05u8 {
+            // Interior table B-tree page: push right-to-left so pop traverses left-to-right.
+            if hdr_off + 12u64 > page.len {
+                fail StorageError.Db { message: "SQLite interior page header truncated" }
+            }
+            let rightmost = read_u32_be(page, hdr_off + 8u64)?
+            stack.push(rightmost)
+            let ptr_base = hdr_off + 12u64
+            let i = cell_count
+            while i > 0u64 {
+                i -= 1u64
+                let cell_off = read_u16_be(page, ptr_base + i * 2u64)?.to_u64()
+                let left_child = read_u32_be(page, cell_off)?
+                stack.push(left_child)
+            }
+        } else {
+            fail StorageError.Db { message: "Unexpected SQLite table B-tree page type: $ptype" }
+        }
+    }
+    rows
+}
+
+// ============================================================================
+// CREATE TABLE Column Name Parser (Handles v1/v2/v3 & Arbitrary ALTER ORDER)
+// ============================================================================
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn parse_create_table_columns(sql: str) -> Map<str, u64> {
+    let cols = Map.new<str, u64>()
+    let b: [u8] = sql
+    let open_idx = 0u64
+    let found_open = for i in 0u64..b.len {
+        if b[i] == 40u8 {
+            open_idx = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_open {
+        return cols
+    }
+
+    // Split top-level comma-separated items inside CREATE TABLE (...).
+    let items = Vec.new<str>()
+    let depth = 0i32
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let in_br = false
+    let item_start = open_idx + 1u64
+
+    for i in (open_idx + 1u64)..b.len {
+        let ch = b[i]
+        if in_sq {
+            if ch == 39u8 { in_sq = false }
+            continue
+        }
+        if in_dq {
+            if ch == 34u8 { in_dq = false }
+            continue
+        }
+        if in_bt {
+            if ch == 96u8 { in_bt = false }
+            continue
+        }
+        if in_br {
+            if ch == 93u8 { in_br = false }
+            continue
+        }
+        if ch == 39u8 {
+            in_sq = true
+        } else if ch == 34u8 {
+            in_dq = true
+        } else if ch == 96u8 {
+            in_bt = true
+        } else if ch == 91u8 {
+            in_br = true
+        } else if ch == 40u8 {
+            depth += 1i32
+        } else if ch == 41u8 {
+            if depth == 0i32 {
+                items.push(sql[item_start..i].clone())
+                break
+            }
+            depth -= 1i32
+        } else if ch == 44u8 && depth == 0i32 {
+            items.push(sql[item_start..i].clone())
+            item_start = i + 1u64
+        }
+    }
+
+    let col_idx = 0u64
+    for raw_item in items {
+        let trimmed = raw_item.trim()
+        if trimmed.is_empty() { continue }
+        let tb: [u8] = trimmed
+        let first = tb[0u64]
+        let quoted = false
+        let name = ""
+
+        if first == 34u8 || first == 96u8 || first == 91u8 {
+            quoted = true
+            let end_ch = if first == 91u8 { 93u8 } else { first }
+            let j = 1u64
+            while j < tb.len && tb[j] != end_ch {
+                j += 1u64
+            }
+            name = trimmed[1u64..j].clone()
+        } else {
+            let j = 0u64
+            while j < tb.len && is_ident_byte(tb[j]) {
+                j += 1u64
+            }
+            name = trimmed[0u64..j].clone()
+        }
+
+        if name.is_empty() { continue }
+        let low = ascii_lower_str(name)
+        if !quoted {
+            if low == "primary"
+                || low == "foreign"
+                || low == "unique"
+                || low == "check"
+                || low == "constraint"
+            {
+                continue
+            }
+        }
+        cols.insert(move low, col_idx)
+        col_idx += 1u64
+    }
+    cols
+}
+
+priv fn cell_by_col(row: [SqlVal], cols: Map<str, u64>, name: str) -> SqlVal {
+    match cols.lookup(name) {
+        .Some(idx) => {
+            if idx < row.len {
+                match row[idx] {
+                    .Null => .Null
+                    .Int(n) => .Int(n)
+                    .Real(f) => .Real(f)
+                    .Text(s) => .Text(s.clone())
+                    .Blob(b) => .Blob(b.clone())
+                }
+            } else {
+                .Null
+            }
+        }
+        .None => .Null
+    }
+}
+
+pub fn read_sqlite_snapshot(path: str) -> SqlSnapshot
+    needs { std.sys.Fs } fails { StorageError } {
+    let reader_opt = open_sqlite_reader(path)?
+    let .Some(r) = move reader_opt else {
+        return SqlSnapshot {
+            notes: [],
+            attachments: [],
+            settings: [],
+        }
+    }
+
+    let master_rows = scan_table_btree(r, 1u32)?
+    let notes_root = 0u32
+    let notes_cols = Map.new<str, u64>()
+    let atts_root = 0u32
+    let atts_cols = Map.new<str, u64>()
+    let settings_root = 0u32
+    let settings_cols = Map.new<str, u64>()
+
+    for row in master_rows {
+        if row.len() < 5u64 { continue }
+        let obj_type = row[0u64].as_str() ?? ""
+        if obj_type != "table" { continue }
+        let tbl_name = ascii_lower_str(row[1u64].as_str() ?? "")
+        let rootpg = (row[3u64].as_i64() ?? 0i64).to_u32()
+        let ddl = row[4u64].as_str() ?? ""
+        if rootpg == 0u32 { continue }
+        if tbl_name == "notes" {
+            notes_root = rootpg
+            notes_cols = parse_create_table_columns(ddl)
+        } else if tbl_name == "attachments" {
+            atts_root = rootpg
+            atts_cols = parse_create_table_columns(ddl)
+        } else if tbl_name == "settings" {
+            settings_root = rootpg
+            settings_cols = parse_create_table_columns(ddl)
+        }
+    }
+
+    let notes = Vec.new<Note>()
+    if notes_root > 0u32 {
+        let raw_notes = scan_table_btree(r, notes_root)?
+        for row in raw_notes {
+            let rv = row.view_of()
+            let id = cell_by_col(rv, notes_cols, "id").as_str() ?? continue
+            let content = cell_by_col(rv, notes_cols, "content").as_str() ?? ""
+            let color = cell_by_col(rv, notes_cols, "color").as_str() ?? DEFAULT_NOTE_COLOR
+            let pinned = (cell_by_col(rv, notes_cols, "pinned").as_i64() ?? 0i64) == 1i64
+            let text_height = cell_by_col(rv, notes_cols, "text_height").as_i64()
+            let created_at = cell_by_col(rv, notes_cols, "created_at").as_i64() ?? 0i64
+            let updated_at = cell_by_col(rv, notes_cols, "updated_at").as_i64() ?? created_at
+            let sort_order = cell_by_col(rv, notes_cols, "sort_order").as_i64() ?? -updated_at
+            notes.push(Note {
+                id: move id,
+                content: move content,
+                color: move color,
+                pinned,
+                sort_order,
+                text_height,
+                attachments: [],
+                created_at,
+                updated_at,
+            })
+        }
+    }
+
+    let attachments = Vec.new<(str, NoteAttachment)>()
+    if atts_root > 0u32 {
+        let raw_atts = scan_table_btree(r, atts_root)?
+        for row in raw_atts {
+            let rv = row.view_of()
+            let id = cell_by_col(rv, atts_cols, "id").as_str() ?? continue
+            let note_id = cell_by_col(rv, atts_cols, "note_id").as_str() ?? continue
+            let src_s = cell_by_col(rv, atts_cols, "source").as_str() ?? "url"
+            let source = AttachmentSource.parse_strict(src_s) ?? AttachmentSource.Url
+            let value = cell_by_col(rv, atts_cols, "value").as_str() ?? ""
+            let name = cell_by_col(rv, atts_cols, "name").as_str()
+            let created_at = cell_by_col(rv, atts_cols, "created_at").as_i64() ?? 0i64
+            let kind = match cell_by_col(rv, atts_cols, "kind").as_str() {
+                .Some(ks) => AttachmentKind.parse_strict(ks) ?? infer_attachment_kind(source, value)
+                .None => {
+                    if atts_cols.lookup("kind") is .None {
+                        AttachmentKind.Image
+                    } else {
+                        infer_attachment_kind(source, value)
+                    }
+                }
+            }
+            attachments.push((
+                move note_id,
+                NoteAttachment {
+                    id: move id,
+                    kind,
+                    source,
+                    value: move value,
+                    name: move name,
+                    created_at,
+                },
+            ))
+        }
+    }
+
+    attachments.sort_by { a, b =>
+        cmp_i64_asc(a.1.created_at, b.1.created_at)
+    }
+
+    let settings = Vec.new<(str, str)>()
+    if settings_root > 0u32 {
+        let raw_settings = scan_table_btree(r, settings_root)?
+        for row in raw_settings {
+            let rv = row.view_of()
+            let k = cell_by_col(rv, settings_cols, "key").as_str() ?? continue
+            let v = cell_by_col(rv, settings_cols, "value").as_str() ?? ""
+            settings.push((move k, move v))
+        }
+    }
+
+    SqlSnapshot {
+        notes: move notes,
+        attachments: move attachments,
+        settings: move settings,
+    }
+}
+
+// ============================================================================
+// Standard SQLite 3 Bulk-Loading Writer (Tables + Indexes + Overflow Pages)
+// ============================================================================
+
+priv struct PageBuilder {
+    pages: Vec<Vec<u8>>
+}
+
+priv fn PageBuilder.new() -> PageBuilder {
+    let pages = Vec.new<Vec<u8>>()
+    // Reserve Page 1 for DB header + sqlite_master.
+    pages.push(Vec.filled<u8>(SQLITE_PAGE_SIZE, 0u8))
+    PageBuilder { pages: move pages }
+}
+
+priv fn PageBuilder.alloc_page(mut pb: PageBuilder, move page: Vec<u8>) -> u32 {
+    pb.pages.push(move page)
+    pb.pages.len().to_u32()
+}
+
+priv fn split_overflow(
+    mut pb: PageBuilder,
+    payload: [u8],
+    max_local: u64,
+) -> (Vec<u8>, u32) {
+    if payload.len <= max_local {
+        return (payload.to_vec(), 0u32)
+    }
+    let k = SQLITE_MIN_LOCAL + ((payload.len - SQLITE_MIN_LOCAL) % SQLITE_OVF_PAYLOAD)
+    let local_len = if k <= max_local { k } else { SQLITE_MIN_LOCAL }
+    let local = payload[0u64..local_len].to_vec()
+
+    let remaining = payload.len - local_len
+    let num_ovf = (remaining + SQLITE_OVF_PAYLOAD - 1u64) / SQLITE_OVF_PAYLOAD
+    let first_pg = (pb.pages.len() + 1u64).to_u32()
+
+    let off = local_len
+    for i in 0u64..num_ovf {
+        let page = Vec.filled<u8>(SQLITE_PAGE_SIZE, 0u8)
+        let next_pg = if i + 1u64 < num_ovf {
+            first_pg + (i + 1u64).to_u32()
+        } else {
+            0u32
+        }
+        put_u32_be(mut page.items.slice_mut(0u64, 4u64), 0u64, next_pg)
+        let chunk = std.num.min(payload.len - off, SQLITE_OVF_PAYLOAD)
+        for j in 0u64..chunk {
+            page[4u64 + j] = payload[off + j]
+        }
+        off += chunk
+        let _ = pb.alloc_page(move page)
+    }
+    (move local, first_pg)
+}
+
+priv fn pack_leaf_page(
+    ptype: u8,
+    hdr_off: u64,
+    cells: [Vec<u8>],
+) -> Vec<u8> {
+    let page = Vec.filled<u8>(SQLITE_PAGE_SIZE, 0u8)
+    let count = cells.len
+    let content_off = SQLITE_PAGE_SIZE
+    let ptr_off = hdr_off + 8u64
+
+    for i in 0u64..count {
+        let cell = cells[i].view_of()
+        content_off -= cell.len
+        for j in 0u64..cell.len {
+            page[content_off + j] = cell[j]
+        }
+        put_u16_be(
+            mut page.items.slice_mut(ptr_off + i * 2u64, ptr_off + i * 2u64 + 2u64),
+            0u64,
+            content_off.to_u16(),
+        )
+    }
+
+    page[hdr_off] = ptype
+    put_u16_be(mut page.items.slice_mut(hdr_off + 1u64, hdr_off + 3u64), 0u64, 0u16)
+    put_u16_be(mut page.items.slice_mut(hdr_off + 3u64, hdr_off + 5u64), 0u64, count.to_u16())
+    let start_val = if content_off == 65536u64 { 0u16 } else { content_off.to_u16() }
+    put_u16_be(mut page.items.slice_mut(hdr_off + 5u64, hdr_off + 7u64), 0u64, start_val)
+    page[hdr_off + 7u64] = 0u8
+    page
+}
+
+priv fn pack_interior_page(
+    ptype: u8,
+    cells: [Vec<u8>],
+    rightmost_child: u32,
+) -> Vec<u8> {
+    let page = Vec.filled<u8>(SQLITE_PAGE_SIZE, 0u8)
+    let count = cells.len
+    let content_off = SQLITE_PAGE_SIZE
+    let ptr_off = 12u64
+
+    for i in 0u64..count {
+        let cell = cells[i].view_of()
+        content_off -= cell.len
+        for j in 0u64..cell.len {
+            page[content_off + j] = cell[j]
+        }
+        put_u16_be(
+            mut page.items.slice_mut(ptr_off + i * 2u64, ptr_off + i * 2u64 + 2u64),
+            0u64,
+            content_off.to_u16(),
+        )
+    }
+
+    page[0u64] = ptype
+    put_u16_be(mut page.items.slice_mut(1u64, 3u64), 0u64, 0u16)
+    put_u16_be(mut page.items.slice_mut(3u64, 5u64), 0u64, count.to_u16())
+    let start_val = if content_off == 65536u64 { 0u16 } else { content_off.to_u16() }
+    put_u16_be(mut page.items.slice_mut(5u64, 7u64), 0u64, start_val)
+    page[7u64] = 0u8
+    put_u32_be(mut page.items.slice_mut(8u64, 12u64), 0u64, rightmost_child)
+    page
+}
+
+priv fn make_table_leaf_cell(mut pb: PageBuilder, rowid: u64, payload: [u8]) -> Vec<u8> {
+    let (local, ovf) = split_overflow(mut pb, payload, SQLITE_TABLE_MAX_LOCAL)
+    let extra = if ovf != 0u32 { 4u64 } else { 0u64 }
+    let cell = Vec.with_capacity<u8>(
+        sqlite_varint_len(payload.len) + sqlite_varint_len(rowid) + local.len() + extra,
+    )
+    sqlite_write_varint(mut cell, payload.len)
+    sqlite_write_varint(mut cell, rowid)
+    cell.push_bytes(local.view_of())
+    if ovf != 0u32 {
+        push_u32_be(mut cell, ovf)
+    }
+    cell
+}
+
+priv fn build_table_btree(mut pb: PageBuilder, payloads: Vec<Vec<u8>>) -> u32 {
+    if payloads.is_empty() {
+        let empty = pack_leaf_page(0x0Du8, 0u64, [])
+        return pb.alloc_page(move empty)
+    }
+
+    let leaves = Vec.new<(u32, u64)>()
+    let cur_cells = Vec.new<Vec<u8>>()
+    let cur_used = 8u64
+    let cur_max_rowid = 0u64
+
+    for i in 0u64..payloads.len() {
+        let rowid = i + 1u64
+        let cell = make_table_leaf_cell(mut pb, rowid, payloads[i].view_of())
+        let need = 2u64 + cell.len()
+        if !cur_cells.is_empty() && cur_used + need > SQLITE_PAGE_SIZE {
+            let page = pack_leaf_page(0x0Du8, 0u64, cur_cells.view_of())
+            let pgno = pb.alloc_page(move page)
+            leaves.push((pgno, cur_max_rowid))
+            cur_cells = Vec.new<Vec<u8>>()
+            cur_used = 8u64
+        }
+        cur_cells.push(move cell)
+        cur_used += need
+        cur_max_rowid = rowid
+    }
+    if !cur_cells.is_empty() {
+        let page = pack_leaf_page(0x0Du8, 0u64, cur_cells.view_of())
+        let pgno = pb.alloc_page(move page)
+        leaves.push((pgno, cur_max_rowid))
+    }
+
+    let level = move leaves
+    while level.len() > 1u64 {
+        let next_level = Vec.new<(u32, u64)>()
+        let group = Vec.new<(u32, u64)>()
+        let used = 12u64
+
+        for i in 0u64..level.len() {
+            let (child_pg, child_max) = level[i]
+            let is_last = i + 1u64 == level.len()
+
+            if group.is_empty() {
+                group.push((child_pg, child_max))
+                used = 12u64
+                continue
+            }
+
+            let prev_max = group[group.len() - 1u64].1
+            let prev_need = 2u64 + 4u64 + sqlite_varint_len(prev_max)
+
+            if used + prev_need > SQLITE_PAGE_SIZE {
+                if is_last {
+                    // Keep at least 2 children on the final interior page.
+                    let carry = group.pop() ?? (child_pg, child_max)
+                    let emitted = emit_table_interior(mut pb, group.view_of())
+                    next_level.push(emitted)
+                    group = [carry, (child_pg, child_max)]
+                    used = 12u64 + 2u64 + 4u64 + sqlite_varint_len(carry.1)
+                } else {
+                    let emitted = emit_table_interior(mut pb, group.view_of())
+                    next_level.push(emitted)
+                    group = [(child_pg, child_max)]
+                    used = 12u64
+                }
+            } else {
+                used += prev_need
+                group.push((child_pg, child_max))
+            }
+        }
+        if !group.is_empty() {
+            let emitted = emit_table_interior(mut pb, group.view_of())
+            next_level.push(emitted)
+        }
+        level = move next_level
+    }
+
+    level[0u64].0
+}
+
+priv fn emit_table_interior(mut pb: PageBuilder, children: [(u32, u64)]) -> (u32, u64) {
+    let last_idx = children.len - 1u64
+    let cells = Vec.with_capacity<Vec<u8>>(last_idx)
+    for i in 0u64..last_idx {
+        let (cpg, cmax) = children[i]
+        let cell = Vec.with_capacity<u8>(4u64 + sqlite_varint_len(cmax))
+        push_u32_be(mut cell, cpg)
+        sqlite_write_varint(mut cell, cmax)
+        cells.push(move cell)
+    }
+    let (right_pg, max_rowid) = children[last_idx]
+    let page = pack_interior_page(0x05u8, cells.view_of(), right_pg)
+    let pgno = pb.alloc_page(move page)
+    (pgno, max_rowid)
+}
+
+// --- Classic SQLite Index B-Tree (0x0A leaf / 0x02 interior) ---
+
+priv struct PackedIndexEntry {
+    leaf_cell: Vec<u8>
+}
+
+priv fn pack_index_entry(mut pb: PageBuilder, payload: [u8]) -> PackedIndexEntry {
+    let (local, ovf) = split_overflow(mut pb, payload, SQLITE_INDEX_MAX_LOCAL)
+    let extra = if ovf != 0u32 { 4u64 } else { 0u64 }
+    let cell = Vec.with_capacity<u8>(sqlite_varint_len(payload.len) + local.len() + extra)
+    sqlite_write_varint(mut cell, payload.len)
+    cell.push_bytes(local.view_of())
+    if ovf != 0u32 {
+        push_u32_be(mut cell, ovf)
+    }
+    PackedIndexEntry { leaf_cell: move cell }
+}
+
+priv fn make_index_interior_cell(left_child: u32, entry: PackedIndexEntry) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4u64 + entry.leaf_cell.len())
+    push_u32_be(mut out, left_child)
+    out.push_bytes(entry.leaf_cell.view_of())
+    out
+}
+
+priv fn build_index_btree(mut pb: PageBuilder, sorted_payloads: Vec<Vec<u8>>) -> u32 {
+    if sorted_payloads.is_empty() {
+        let empty = pack_leaf_page(0x0Au8, 0u64, [])
+        return pb.alloc_page(move empty)
+    }
+
+    let entries = Vec.with_capacity<PackedIndexEntry>(sorted_payloads.len())
+    for p in sorted_payloads {
+        entries.push(pack_index_entry(mut pb, p.view_of()))
+    }
+
+    // Fast path: all index entries fit into a single leaf page.
+    let total_leaf_bytes = 8u64
+    for e in entries {
+        total_leaf_bytes += 2u64 + e.leaf_cell.len()
+    }
+    if total_leaf_bytes <= SQLITE_PAGE_SIZE {
+        let cells = Vec.with_capacity<Vec<u8>>(entries.len())
+        for e in entries {
+            cells.push(e.leaf_cell.clone())
+        }
+        let page = pack_leaf_page(0x0Au8, 0u64, cells.view_of())
+        return pb.alloc_page(move page)
+    }
+
+    // Partition entries into leaf pages with promoted separators (each key appears once).
+    let children = Vec.new<u32>()
+    let separators = Vec.new<PackedIndexEntry>()
+    let cur_entries = Vec.new<PackedIndexEntry>()
+    let cur_used = 8u64
+    let n = entries.len()
+
+    for i in 0u64..n {
+        let entry = PackedIndexEntry { leaf_cell: entries[i].leaf_cell.clone() }
+        let need = 2u64 + entry.leaf_cell.len()
+        if !cur_entries.is_empty() && cur_used + need > SQLITE_PAGE_SIZE {
+            if i + 1u64 < n {
+                let cells = Vec.with_capacity<Vec<u8>>(cur_entries.len())
+                for ce in cur_entries { cells.push(ce.leaf_cell.clone()) }
+                let page = pack_leaf_page(0x0Au8, 0u64, cells.view_of())
+                children.push(pb.alloc_page(move page))
+                separators.push(move entry)
+                cur_entries = Vec.new<PackedIndexEntry>()
+                cur_used = 8u64
+            } else {
+                // Final entry did not fit: promote last entry of current leaf so right leaf is non-empty.
+                let promoted = cur_entries.pop() ?? PackedIndexEntry { leaf_cell: [] }
+                let cells = Vec.with_capacity<Vec<u8>>(cur_entries.len())
+                for ce in cur_entries { cells.push(ce.leaf_cell.clone()) }
+                let page = pack_leaf_page(0x0Au8, 0u64, cells.view_of())
+                children.push(pb.alloc_page(move page))
+                separators.push(move promoted)
+                cur_entries = [move entry]
+                cur_used = 8u64 + need
+            }
+        } else {
+            cur_entries.push(move entry)
+            cur_used += need
+        }
+    }
+    if !cur_entries.is_empty() {
+        let cells = Vec.with_capacity<Vec<u8>>(cur_entries.len())
+        for ce in cur_entries { cells.push(ce.leaf_cell.clone()) }
+        let page = pack_leaf_page(0x0Au8, 0u64, cells.view_of())
+        children.push(pb.alloc_page(move page))
+    }
+
+    // Build interior index levels upward until a single root page remains.
+    while !separators.is_empty() {
+        let total_int_bytes = 12u64
+        for s in separators {
+            total_int_bytes += 2u64 + 4u64 + s.leaf_cell.len()
+        }
+        if total_int_bytes <= SQLITE_PAGE_SIZE {
+            let cells = Vec.with_capacity<Vec<u8>>(separators.len())
+            for i in 0u64..separators.len() {
+                cells.push(make_index_interior_cell(children[i], separators[i]))
+            }
+            let right_pg = children[separators.len()]
+            let page = pack_interior_page(0x02u8, cells.view_of(), right_pg)
+            return pb.alloc_page(move page)
+        }
+
+        let next_children = Vec.new<u32>()
+        let next_seps = Vec.new<PackedIndexEntry>()
+        let cur_ch = Vec.new<u32>()
+        let cur_s = Vec.new<PackedIndexEntry>()
+        cur_ch.push(children[0u64])
+        let used = 12u64
+        let m = separators.len()
+
+        for i in 0u64..m {
+            let sep = PackedIndexEntry { leaf_cell: separators[i].leaf_cell.clone() }
+            let next_c = children[i + 1u64]
+            let need = 2u64 + 4u64 + sep.leaf_cell.len()
+            if !cur_s.is_empty() && used + need > SQLITE_PAGE_SIZE {
+                if i + 1u64 < m {
+                    let cells = Vec.with_capacity<Vec<u8>>(cur_s.len())
+                    for j in 0u64..cur_s.len() {
+                        cells.push(make_index_interior_cell(cur_ch[j], cur_s[j]))
+                    }
+                    let rpg = cur_ch[cur_s.len()]
+                    let page = pack_interior_page(0x02u8, cells.view_of(), rpg)
+                    next_children.push(pb.alloc_page(move page))
+                    next_seps.push(move sep)
+                    cur_ch = [next_c]
+                    cur_s = Vec.new<PackedIndexEntry>()
+                    used = 12u64
+                } else {
+                    let promoted = cur_s.pop() ?? PackedIndexEntry { leaf_cell: [] }
+                    let moved_c = cur_ch.pop() ?? next_c
+                    let cells = Vec.with_capacity<Vec<u8>>(cur_s.len())
+                    for j in 0u64..cur_s.len() {
+                        cells.push(make_index_interior_cell(cur_ch[j], cur_s[j]))
+                    }
+                    let rpg = cur_ch[cur_s.len()]
+                    let page = pack_interior_page(0x02u8, cells.view_of(), rpg)
+                    next_children.push(pb.alloc_page(move page))
+                    next_seps.push(move promoted)
+                    cur_ch = [moved_c, next_c]
+                    cur_s = [move sep]
+                    used = 12u64 + need
+                }
+            } else {
+                cur_s.push(move sep)
+                cur_ch.push(next_c)
+                used += need
+            }
+        }
+        if !cur_s.is_empty() {
+            let cells = Vec.with_capacity<Vec<u8>>(cur_s.len())
+            for j in 0u64..cur_s.len() {
+                cells.push(make_index_interior_cell(cur_ch[j], cur_s[j]))
+            }
+            let rpg = cur_ch[cur_s.len()]
+            let page = pack_interior_page(0x02u8, cells.view_of(), rpg)
+            next_children.push(pb.alloc_page(move page))
+        }
+        children = move next_children
+        separators = move next_seps
+    }
+
+    children[0u64]
+}
+
+// --- Index Sort Comparators (SQLite BINARY collation + ASC/DESC) ---
+
+priv fn cmp_str_binary(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min(ab.len, bb.len)
+    for i in 0u64..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len < bb.len { .Less }
+    else if ab.len > bb.len { .Greater }
+    else { .Equal }
+}
+
+priv fn cmp_i64_asc(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64_desc(a: i64, b: i64) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv struct IdKey {
+    key: str
+    rowid: i64
+}
+
+priv struct AttNoteKey {
+    note_id: str
+    created_at: i64
+    rowid: i64
+}
+
+@derive(Copy)
+priv struct NoteSortKey {
+    pinned: i64
+    sort_order: i64
+    updated_at: i64
+    rowid: i64
+}
+
+priv fn serialize_sqlite_snapshot(snap: SqlSnapshot) -> Vec<u8> {
+    // Deduplicate primary keys defensively (keep last occurrence).
+    let dedup_notes = Vec.new<Note>()
+    let note_pos = Map.new<str, u64>()
+    for n in snap.notes {
+        match note_pos.lookup(n.id) {
+            .Some(idx) => {
+                dedup_notes[idx] = n.clone_note()
+            }
+            .None => {
+                note_pos.insert(n.id.clone(), dedup_notes.len())
+                dedup_notes.push(n.clone_note())
+            }
+        }
+    }
+
+    let dedup_atts = Vec.new<(str, NoteAttachment)>()
+    let att_pos = Map.new<str, u64>()
+    for (nid, att) in snap.attachments {
+        match att_pos.lookup(att.id) {
+            .Some(idx) => {
+                dedup_atts[idx] = (nid.clone(), att.clone_item())
+            }
+            .None => {
+                att_pos.insert(att.id.clone(), dedup_atts.len())
+                dedup_atts.push((nid.clone(), att.clone_item()))
+            }
+        }
+    }
+
+    let dedup_settings = Vec.new<(str, str)>()
+    let set_pos = Map.new<str, u64>()
+    for (k, v) in snap.settings {
+        match set_pos.lookup(k) {
+            .Some(idx) => {
+                dedup_settings[idx] = (k.clone(), v.clone())
+            }
+            .None => {
+                set_pos.insert(k.clone(), dedup_settings.len())
+                dedup_settings.push((k.clone(), v.clone()))
+            }
+        }
+    }
+
+    let pb = PageBuilder.new()
+
+    // 1. Table `notes` + indexes `sqlite_autoindex_notes_1` and `idx_notes_sort`.
+    let note_payloads = Vec.with_capacity<Vec<u8>>(dedup_notes.len())
+    let note_pk_keys = Vec.with_capacity<IdKey>(dedup_notes.len())
+    let note_sort_keys = Vec.with_capacity<NoteSortKey>(dedup_notes.len())
+
+    for i in 0u64..dedup_notes.len() {
+        let n = dedup_notes[i]
+        let rowid = (i + 1u64).to_i64()
+        let pin_i = if n.pinned { 1i64 } else { 0i64 }
+        let th_val: SqlVal = match n.text_height {
+            .Some(h) => .Int(h)
+            .None => .Null
+        }
+        let rec: Vec<SqlVal> = [
+            .Text(n.id.clone()),
+            .Text(n.content.clone()),
+            .Text(n.color.clone()),
+            .Int(pin_i),
+            th_val,
+            .Int(n.created_at),
+            .Int(n.updated_at),
+            .Int(n.sort_order),
+        ]
+        note_payloads.push(encode_record(rec.view_of()))
+        note_pk_keys.push(IdKey { key: n.id.clone(), rowid })
+        note_sort_keys.push(NoteSortKey {
+            pinned: pin_i,
+            sort_order: n.sort_order,
+            updated_at: n.updated_at,
+            rowid,
+        })
+    }
+
+    let notes_root = build_table_btree(mut pb, note_payloads)
+
+    note_pk_keys.sort_by { a, b =>
+        let c = cmp_str_binary(a.key, b.key)
+        if c == .Equal { cmp_i64_asc(a.rowid, b.rowid) } else { c }
+    }
+    let note_pk_recs = Vec.with_capacity<Vec<u8>>(note_pk_keys.len())
+    for k in note_pk_keys {
+        let rec: Vec<SqlVal> = [.Text(k.key.clone()), .Int(k.rowid)]
+        note_pk_recs.push(encode_record(rec.view_of()))
+    }
+    let notes_pk_root = build_index_btree(mut pb, note_pk_recs)
+
+    note_sort_keys.sort_by { a, b =>
+        let c1 = cmp_i64_desc(a.pinned, b.pinned)
+        if c1 != .Equal { return c1 }
+        let c2 = cmp_i64_asc(a.sort_order, b.sort_order)
+        if c2 != .Equal { return c2 }
+        let c3 = cmp_i64_desc(a.updated_at, b.updated_at)
+        if c3 != .Equal { return c3 }
+        cmp_i64_asc(a.rowid, b.rowid)
+    }
+    let note_sort_recs = Vec.with_capacity<Vec<u8>>(note_sort_keys.len())
+    for k in note_sort_keys {
+        let rec: Vec<SqlVal> = [
+            .Int(k.pinned),
+            .Int(k.sort_order),
+            .Int(k.updated_at),
+            .Int(k.rowid),
+        ]
+        note_sort_recs.push(encode_record(rec.view_of()))
+    }
+    let notes_sort_root = build_index_btree(mut pb, note_sort_recs)
+
+    // 2. Table `attachments` + indexes `sqlite_autoindex_attachments_1` and `idx_attachments_note`.
+    let att_payloads = Vec.with_capacity<Vec<u8>>(dedup_atts.len())
+    let att_pk_keys = Vec.with_capacity<IdKey>(dedup_atts.len())
+    let att_note_keys = Vec.with_capacity<AttNoteKey>(dedup_atts.len())
+
+    for i in 0u64..dedup_atts.len() {
+        let (nid, att) = dedup_atts[i]
+        let rowid = (i + 1u64).to_i64()
+        let name_val: SqlVal = match att.name {
+            .Some(nm) => .Text(nm.clone())
+            .None => .Null
+        }
+        let rec: Vec<SqlVal> = [
+            .Text(att.id.clone()),
+            .Text(nid.clone()),
+            .Text(att.source.as_str()),
+            .Text(att.value.clone()),
+            name_val,
+            .Int(att.created_at),
+            .Text(att.kind.as_str()),
+        ]
+        att_payloads.push(encode_record(rec.view_of()))
+        att_pk_keys.push(IdKey { key: att.id.clone(), rowid })
+        att_note_keys.push(AttNoteKey {
+            note_id: nid.clone(),
+            created_at: att.created_at,
+            rowid,
+        })
+    }
+
+    let atts_root = build_table_btree(mut pb, att_payloads)
+
+    att_pk_keys.sort_by { a, b =>
+        let c = cmp_str_binary(a.key, b.key)
+        if c == .Equal { cmp_i64_asc(a.rowid, b.rowid) } else { c }
+    }
+    let att_pk_recs = Vec.with_capacity<Vec<u8>>(att_pk_keys.len())
+    for k in att_pk_keys {
+        let rec: Vec<SqlVal> = [.Text(k.key.clone()), .Int(k.rowid)]
+        att_pk_recs.push(encode_record(rec.view_of()))
+    }
+    let atts_pk_root = build_index_btree(mut pb, att_pk_recs)
+
+    att_note_keys.sort_by { a, b =>
+        let c1 = cmp_str_binary(a.note_id, b.note_id)
+        if c1 != .Equal { return c1 }
+        let c2 = cmp_i64_asc(a.created_at, b.created_at)
+        if c2 != .Equal { return c2 }
+        cmp_i64_asc(a.rowid, b.rowid)
+    }
+    let att_note_recs = Vec.with_capacity<Vec<u8>>(att_note_keys.len())
+    for k in att_note_keys {
+        let rec: Vec<SqlVal> = [
+            .Text(k.note_id.clone()),
+            .Int(k.created_at),
+            .Int(k.rowid),
+        ]
+        att_note_recs.push(encode_record(rec.view_of()))
+    }
+    let atts_idx_root = build_index_btree(mut pb, att_note_recs)
+
+    // 3. Table `settings` + index `sqlite_autoindex_settings_1`.
+    let set_payloads = Vec.with_capacity<Vec<u8>>(dedup_settings.len())
+    let set_pk_keys = Vec.with_capacity<IdKey>(dedup_settings.len())
+
+    for i in 0u64..dedup_settings.len() {
+        let (k, v) = dedup_settings[i]
+        let rowid = (i + 1u64).to_i64()
+        let rec: Vec<SqlVal> = [.Text(k.clone()), .Text(v.clone())]
+        set_payloads.push(encode_record(rec.view_of()))
+        set_pk_keys.push(IdKey { key: k.clone(), rowid })
+    }
+
+    let settings_root = build_table_btree(mut pb, set_payloads)
+
+    set_pk_keys.sort_by { a, b =>
+        let c = cmp_str_binary(a.key, b.key)
+        if c == .Equal { cmp_i64_asc(a.rowid, b.rowid) } else { c }
+    }
+    let set_pk_recs = Vec.with_capacity<Vec<u8>>(set_pk_keys.len())
+    for k in set_pk_keys {
+        let rec: Vec<SqlVal> = [.Text(k.key.clone()), .Int(k.rowid)]
+        set_pk_recs.push(encode_record(rec.view_of()))
+    }
+    let settings_pk_root = build_index_btree(mut pb, set_pk_recs)
+
+    // 4. Populate Page 1 (`sqlite_master` + 100-byte SQLite 3 header).
+    let master_entries: Vec<Vec<SqlVal>> = [
+        [
+            .Text("table"),
+            .Text("notes"),
+            .Text("notes"),
+            .Int(notes_root.to_i64()),
+            .Text(SQL_NOTES_DDL),
+        ],
+        [
+            .Text("index"),
+            .Text("sqlite_autoindex_notes_1"),
+            .Text("notes"),
+            .Int(notes_pk_root.to_i64()),
+            .Null,
+        ],
+        [
+            .Text("table"),
+            .Text("attachments"),
+            .Text("attachments"),
+            .Int(atts_root.to_i64()),
+            .Text(SQL_ATTACHMENTS_DDL),
+        ],
+        [
+            .Text("index"),
+            .Text("sqlite_autoindex_attachments_1"),
+            .Text("attachments"),
+            .Int(atts_pk_root.to_i64()),
+            .Null,
+        ],
+        [
+            .Text("table"),
+            .Text("settings"),
+            .Text("settings"),
+            .Int(settings_root.to_i64()),
+            .Text(SQL_SETTINGS_DDL),
+        ],
+        [
+            .Text("index"),
+            .Text("sqlite_autoindex_settings_1"),
+            .Text("settings"),
+            .Int(settings_pk_root.to_i64()),
+            .Null,
+        ],
+        [
+            .Text("index"),
+            .Text("idx_attachments_note"),
+            .Text("attachments"),
+            .Int(atts_idx_root.to_i64()),
+            .Text(SQL_IDX_ATTACHMENTS_DDL),
+        ],
+        [
+            .Text("index"),
+            .Text("idx_notes_sort"),
+            .Text("notes"),
+            .Int(notes_sort_root.to_i64()),
+            .Text(SQL_IDX_NOTES_SORT_DDL),
+        ],
+    ]
+
+    let master_cells = Vec.with_capacity<Vec<u8>>(master_entries.len())
+    for i in 0u64..master_entries.len() {
+        let payload = encode_record(master_entries[i].view_of())
+        let rowid = i + 1u64
+        let cell = Vec.with_capacity<u8>(
+            sqlite_varint_len(payload.len()) + sqlite_varint_len(rowid) + payload.len(),
+        )
+        sqlite_write_varint(mut cell, payload.len())
+        sqlite_write_varint(mut cell, rowid)
+        cell.push_bytes(payload.view_of())
+        master_cells.push(move cell)
+    }
+
+    let page1 = pack_leaf_page(0x0Du8, 100u64, master_cells.view_of())
+    let magic: [u8] = "SQLite format 3\0"
+    for i in 0u64..16u64 {
+        page1[i] = magic[i]
+    }
+    let total_pages = pb.pages.len().to_u32()
+    put_u16_be(mut page1.items.slice_mut(16u64, 18u64), 0u64, SQLITE_PAGE_SIZE.to_u16())
+    page1[18u64] = 1u8
+    page1[19u64] = 1u8
+    page1[20u64] = 0u8
+    page1[21u64] = 64u8
+    page1[22u64] = 32u8
+    page1[23u64] = 32u8
+    put_u32_be(mut page1.items.slice_mut(24u64, 28u64), 0u64, 1u32)
+    put_u32_be(mut page1.items.slice_mut(28u64, 32u64), 0u64, total_pages)
+    put_u32_be(mut page1.items.slice_mut(40u64, 44u64), 0u64, 1u32)
+    put_u32_be(mut page1.items.slice_mut(44u64, 48u64), 0u64, 4u32)
+    put_u32_be(mut page1.items.slice_mut(56u64, 60u64), 0u64, 1u32)
+    put_u32_be(mut page1.items.slice_mut(92u64, 96u64), 0u64, 1u32)
+    put_u32_be(mut page1.items.slice_mut(96u64, 100u64), 0u64, 3045000u32)
+
+    pb.pages[0u64] = move page1
+
+    let out = Vec.with_capacity<u8>(pb.pages.len() * SQLITE_PAGE_SIZE)
+    for pg in pb.pages {
+        out.push_bytes(pg.view_of())
+    }
+    out
+}
+
+pub fn write_sqlite_snapshot(path: str, snap: SqlSnapshot)
+    needs { std.sys.Fs } fails { StorageError } {
+    let parent_dir = std.path.parent(path) ?? ""
+    if !parent_dir.is_empty() {
+        std.sys.Fs.make_dir_all(parent_dir) catch {
+            std.sys.IoError { kind, path: p } => fail StorageError.Io { message: "$p: ${kind.message()}" }
+        }
+    }
+    let bytes = serialize_sqlite_snapshot(snap)
+    std.sys.Fs.write_durable(path, bytes.view_of(), .Stable) catch {
+        std.sys.IoError { kind, path: p } => fail StorageError.Io { message: "$p: ${kind.message()}" }
+    }
+    // Clean up obsolete WAL/SHM sidecars after replacing main DB with clean v3 snapshot.
+    let _ = try_remove_file("${path}-wal")
+    let _ = try_remove_file("${path}-shm")
+}
